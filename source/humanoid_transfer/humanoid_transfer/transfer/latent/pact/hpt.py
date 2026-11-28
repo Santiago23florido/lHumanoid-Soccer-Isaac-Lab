@@ -114,7 +114,7 @@ class HptPolicy(nn.Module):
             )  # (n, history, J * obs + imu)
             tokens = torch.cat([self.proprio[b](per_step) + self.source[0], plan_tokens[rows]], dim=1)
             pooled = self.norm(self.trunk(tokens)).mean(dim=1)
-            out[rows, :joints] = self.heads[b](pooled)
+            out[rows, :joints] = self.heads[b](pooled).to(out.dtype)
         return joint_obs.new_zeros(batch, LEARNED), out * bodies.mask
 
 

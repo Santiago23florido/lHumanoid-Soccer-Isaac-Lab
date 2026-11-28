@@ -572,9 +572,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--decoupled-anchor",
-        default="",
+        default="mgl",
         choices=("", "radian", "mgl"),
-        help="PACT v2.3 decoupled operational-space ZMP prior ('radian' or 'mgl' residual)",
+        help="PACT v2.3 decoupled operational-space ZMP prior ('mgl' default, 'radian', or '' legacy v2.2)",
     )
     parser.add_argument(
         "--labels",
@@ -608,8 +608,9 @@ def main() -> int:
         # Follow the --init checkpoint's architecture (v1 vs v2 vs v2.3) automatically.
         if not init.get("dims", {}).get("impedance_anchor", False):
             args.no_impedance_anchor = True
-        elif init.get("dims", {}).get("decoupled_anchor", ""):
-            args.decoupled_anchor = init["dims"]["decoupled_anchor"]
+            args.decoupled_anchor = ""
+        else:
+            args.decoupled_anchor = init.get("dims", {}).get("decoupled_anchor", "")
     arms = args.arms.split(",")
     registry = json.loads((REPO / "transfer/bodies/bodies.json").read_text("utf-8"))
     names = [b for b in args.bodies.split(",") if b]
@@ -875,7 +876,7 @@ def main() -> int:
                     **({"body_tokens": 0} if arm == "pact_nb" else {}),
                 )
             model = PactPolicy(dims).to(device)
-            default_aw = 0.1 if use_imp else 1.0
+            default_aw = 0.0 if args.adapt else (0.1 if use_imp else 1.0)
             anchor_weight = (args.anchor_weight if args.anchor_weight is not None else default_aw) if anchored else 0.0
         elif arm == "urma_d":
             kind = "urma"
@@ -1014,7 +1015,8 @@ def main() -> int:
                     if dec_mode in ("radian", "mgl"):
                         d_key = "delta_q" if dec_mode == "radian" else "delta_mgl"
                         reg_delta = aux[d_key].square()[moved].mean()
-                        loss = bc + 0.5 * bc_anc + 1e-4 * reg_delta + 2e-4 * reg_op
+                        anc_w = 0.1 if args.adapt else 0.5
+                        loss = bc + anc_w * bc_anc + 1e-4 * reg_delta + 2e-4 * reg_op
                     else:
                         leg_m = leg_table[which]
                         arm_m = arm_table[which]

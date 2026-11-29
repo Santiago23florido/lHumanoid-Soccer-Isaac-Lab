@@ -1,0 +1,81 @@
+{
+  "gate": "G-N3",
+  "added": {
+    "body": "digit",
+    "arm": "full",
+    "probes": [
+      17,
+      30,
+      41,
+      50
+    ],
+    "train_samples": 10740
+  },
+  "config": {
+    "bodies": "g1,nao,h1,cassie,digit",
+    "hold_out": "digit",
+    "captures": "logs/pact/teachers/{body}_{variant}_probes.npz",
+    "dagger": "logs/pact/teachers/{body}_{variant}_train.npz",
+    "dagger_stride": "2",
+    "min_duty": "0.55",
+    "init": "logs/icml/models/loo_hpt_d_digit_s1.pt",
+    "contracts": "g1=walk_dagger3e,nao=walk_dagger2e,h1=walk_dagger3e,cassie=walk_dagger3e,digit=walk_dagger3e",
+    "history": "4",
+    "stride": "1",
+    "width": "256",
+    "steps": "2000",
+    "batch": "512",
+    "lr": "None",
+    "adapt": "full",
+    "probes": "4",
+    "anchor_weight": "None",
+    "no_impedance_anchor": "False",
+    "decoupled_anchor": "mgl",
+    "labels": "",
+    "mirror": "True",
+    "seed": "1",
+    "bootstrap": "2000",
+    "arms": "hold,hpt_d",
+    "device": "cuda",
+    "output": "transfer/results/icml_adapt_hpt_d_digit_full_k4_s1.json",
+    "save": "logs/icml/models/adapt_hpt_d_digit_full_k4_s1.pt"
+  },
+  "parameters": {
+    "hpt_d/tuned": 11237152,
+    "hpt_d": 11237152
+  },
+  "train_seconds": {
+    "hpt_d": 29.3
+  },
+  "label_scale_rad": 3.4733197689056396,
+  "bodies": {
+    "digit": {
+      "held_out": true,
+      "view": 9,
+      "controlled_joints": 26,
+      "test_samples": 34905,
+      "captures": {
+        "logs/pact/teachers/digit_prec_probes.npz": 142305,
+        "logs/pact/teachers/digit_prec_train.npz": 95315
+      },
+      "label_variance_rad2": 0.01632526144385338,
+      "label_variance_torque": 0.0037105546798557043,
+      "hold": {
+        "rmse": 0.051636306670419026,
+        "se": 0.003222113508123343,
+        "r2": 0.2814259479261436,
+        "rmse_rad": 0.11060931826493219,
+        "se_rad": 0.007204976114992929,
+        "r2_rad": 0.2505834293069884
+      },
+      "hpt_d": {
+        "rmse": 0.012379426878829704,
+        "se": 0.0005017797089645846,
+        "r2": 0.9586988416242223,
+        "rmse_rad": 0.026094919181329453,
+        "se_rad": 0.0010645873426383386,
+        "r2_rad": 0.9582888870437049
+      }
+    }
+  }
+}

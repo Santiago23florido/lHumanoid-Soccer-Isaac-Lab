@@ -1,0 +1,93 @@
+{
+  "gate": "G-N3",
+  "added": {
+    "body": "g1",
+    "arm": "full",
+    "probes": [
+      6,
+      11,
+      14,
+      18,
+      21,
+      23,
+      38,
+      41,
+      43,
+      47,
+      49,
+      50,
+      57,
+      59,
+      61,
+      65
+    ],
+    "train_samples": 42960
+  },
+  "config": {
+    "bodies": "g1,nao,h1,cassie,digit",
+    "hold_out": "g1",
+    "captures": "logs/pact/teachers/{body}_{variant}_probes.npz",
+    "dagger": "logs/pact/teachers/{body}_{variant}_train.npz",
+    "dagger_stride": "2",
+    "min_duty": "0.55",
+    "init": "logs/icml/models/loo_hpt_d_g1_s2.pt",
+    "contracts": "g1=walk_dagger3e,nao=walk_dagger2e,h1=walk_dagger3e,cassie=walk_dagger3e,digit=walk_dagger3e",
+    "history": "4",
+    "stride": "1",
+    "width": "256",
+    "steps": "2000",
+    "batch": "512",
+    "lr": "None",
+    "adapt": "full",
+    "probes": "16",
+    "anchor_weight": "None",
+    "no_impedance_anchor": "False",
+    "decoupled_anchor": "mgl",
+    "labels": "",
+    "mirror": "True",
+    "seed": "2",
+    "bootstrap": "2000",
+    "arms": "hold,hpt_d",
+    "device": "cuda",
+    "output": "transfer/results/icml_adapt_hpt_d_g1_full_k16_s2.json",
+    "save": "logs/icml/models/adapt_hpt_d_g1_full_k16_s2.pt"
+  },
+  "parameters": {
+    "hpt_d/tuned": 11237152,
+    "hpt_d": 11237152
+  },
+  "train_seconds": {
+    "hpt_d": 26.8
+  },
+  "label_scale_rad": 2.7841334342956543,
+  "bodies": {
+    "g1": {
+      "held_out": true,
+      "view": 8,
+      "controlled_joints": 37,
+      "test_samples": 34905,
+      "captures": {
+        "logs/pact/teachers/g1_prec_probes.npz": 142305,
+        "logs/pact/teachers/g1_prec_train.npz": 95315
+      },
+      "label_variance_rad2": 0.9782543778419495,
+      "label_variance_torque": 0.013528007082641125,
+      "hold": {
+        "rmse": 0.08871305258635696,
+        "se": 0.0038391253804259335,
+        "r2": 0.4182435449940852,
+        "rmse_rad": 0.14060790102361292,
+        "se_rad": 0.005987063343739661,
+        "r2_rad": 0.9797899383605735
+      },
+      "hpt_d": {
+        "rmse": 0.016655186583487042,
+        "se": 0.0009921633040944219,
+        "r2": 0.9794947464945822,
+        "rmse_rad": 0.19845281999297903,
+        "se_rad": 0.04867385928373214,
+        "r2_rad": 0.9597410202721908
+      }
+    }
+  }
+}

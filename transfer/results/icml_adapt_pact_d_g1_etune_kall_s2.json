@@ -1,0 +1,119 @@
+{
+  "gate": "G-N3",
+  "added": {
+    "body": "g1",
+    "arm": "etune",
+    "probes": [
+      1,
+      2,
+      5,
+      6,
+      9,
+      10,
+      11,
+      14,
+      15,
+      17,
+      18,
+      19,
+      21,
+      22,
+      23,
+      25,
+      27,
+      30,
+      31,
+      34,
+      35,
+      37,
+      38,
+      41,
+      43,
+      45,
+      47,
+      49,
+      50,
+      51,
+      53,
+      54,
+      57,
+      59,
+      61,
+      62,
+      63,
+      65,
+      66,
+      67
+    ],
+    "train_samples": 107400
+  },
+  "config": {
+    "bodies": "g1,nao,h1,cassie,digit",
+    "hold_out": "g1",
+    "captures": "logs/pact/teachers/{body}_{variant}_probes.npz",
+    "dagger": "logs/pact/teachers/{body}_{variant}_train.npz",
+    "dagger_stride": "2",
+    "min_duty": "0.55",
+    "init": "logs/icml/models/loo_pact_d_g1_s2.pt",
+    "contracts": "g1=walk_dagger3e,nao=walk_dagger2e,h1=walk_dagger3e,cassie=walk_dagger3e,digit=walk_dagger3e",
+    "history": "4",
+    "stride": "1",
+    "width": "256",
+    "steps": "2000",
+    "batch": "512",
+    "lr": "None",
+    "adapt": "etune",
+    "probes": "0",
+    "anchor_weight": "None",
+    "no_impedance_anchor": "False",
+    "decoupled_anchor": "mgl",
+    "labels": "",
+    "mirror": "True",
+    "seed": "2",
+    "bootstrap": "2000",
+    "arms": "hold,pact_d",
+    "device": "cuda",
+    "output": "transfer/results/icml_adapt_pact_d_g1_etune_kall_s2.json",
+    "save": "logs/icml/models/adapt_pact_d_g1_etune_kall_s2.pt"
+  },
+  "parameters": {
+    "pact_d/tuned": 13824,
+    "pact_d": 11853457
+  },
+  "train_seconds": {
+    "pact_d": 56.3
+  },
+  "label_scale_rad": 2.7841334342956543,
+  "bodies": {
+    "g1": {
+      "held_out": true,
+      "view": 8,
+      "controlled_joints": 37,
+      "test_samples": 34905,
+      "captures": {
+        "logs/pact/teachers/g1_prec_probes.npz": 142305,
+        "logs/pact/teachers/g1_prec_train.npz": 95315
+      },
+      "label_variance_rad2": 0.9782543778419495,
+      "label_variance_torque": 0.013528007082641125,
+      "hold": {
+        "rmse": 0.08871305258635696,
+        "se": 0.0038391253804259335,
+        "r2": 0.4182435449940852,
+        "rmse_rad": 0.14060790102361292,
+        "se_rad": 0.005987063343739661,
+        "r2_rad": 0.9797899383605735
+      },
+      "pact_d": {
+        "rmse": 0.07205034090221253,
+        "se": 0.006582661275468069,
+        "r2": 0.6162589160768511,
+        "rmse_rad": 1.262794529200941,
+        "se_rad": 0.06727308018650277,
+        "r2_rad": -0.6300975147731425
+      },
+      "pact_d_minus_hold": -0.016662711684144432,
+      "pact_d_minus_hold_se": 0.005519741820395582
+    }
+  }
+}

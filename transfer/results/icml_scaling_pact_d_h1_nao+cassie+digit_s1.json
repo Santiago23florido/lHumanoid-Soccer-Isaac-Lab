@@ -1,0 +1,163 @@
+{
+  "gate": "G-D0",
+  "added": null,
+  "config": {
+    "bodies": "nao,cassie,digit,h1",
+    "hold_out": "h1",
+    "captures": "logs/pact/teachers/{body}_{variant}_probes.npz",
+    "dagger": "logs/pact/teachers/{body}_{variant}_train.npz",
+    "dagger_stride": "2",
+    "min_duty": "0.55",
+    "init": "None",
+    "contracts": "g1=walk_dagger3e,nao=walk_dagger2e,h1=walk_dagger3e,cassie=walk_dagger3e,digit=walk_dagger3e",
+    "history": "4",
+    "stride": "1",
+    "width": "256",
+    "steps": "24000",
+    "batch": "512",
+    "lr": "None",
+    "adapt": "",
+    "probes": "0",
+    "anchor_weight": "None",
+    "no_impedance_anchor": "False",
+    "decoupled_anchor": "mgl",
+    "labels": "",
+    "mirror": "True",
+    "seed": "1",
+    "bootstrap": "2000",
+    "arms": "hold,pact_d",
+    "device": "cuda",
+    "output": "transfer/results/icml_scaling_pact_d_h1_nao+cassie+digit_s1.json",
+    "save": "logs/icml/models/scaling_pact_d_h1_nao+cassie+digit_s1.pt"
+  },
+  "parameters": {
+    "pact_d": 11839633
+  },
+  "train_seconds": {
+    "pact_d": 2282.7
+  },
+  "label_scale_rad": 3.2038040161132812,
+  "bodies": {
+    "nao": {
+      "held_out": false,
+      "view": 4,
+      "controlled_joints": 19,
+      "test_samples": 34905,
+      "captures": {
+        "logs/pact/teachers/nao_prec_probes.npz": 142305,
+        "logs/pact/teachers/nao_prec_train.npz": 95314
+      },
+      "label_variance_rad2": 0.05823758244514465,
+      "label_variance_torque": 0.2893213927745819,
+      "hold": {
+        "rmse": 0.5312994895368653,
+        "se": 0.01335203174009029,
+        "r2": 0.02434050627239448,
+        "rmse_rad": 0.20133292077386472,
+        "se_rad": 0.008794318999716213,
+        "r2_rad": 0.3039727674068601
+      },
+      "pact_d": {
+        "rmse": 0.04719221804540619,
+        "se": 0.0009176615245509014,
+        "r2": 0.9923023133140503,
+        "rmse_rad": 0.04751633127607373,
+        "se_rad": 0.0022908487116147934,
+        "r2_rad": 0.9612311930276864
+      },
+      "pact_d_minus_hold": -0.48410727149145916,
+      "pact_d_minus_hold_se": 0.013941127583926582
+    },
+    "cassie": {
+      "held_out": false,
+      "view": 9,
+      "controlled_joints": 12,
+      "test_samples": 34905,
+      "captures": {
+        "logs/pact/teachers/cassie_sole_probes.npz": 142305,
+        "logs/pact/teachers/cassie_sole_train.npz": 95316
+      },
+      "label_variance_rad2": 0.6336101293563843,
+      "label_variance_torque": 0.02413780428469181,
+      "hold": {
+        "rmse": 0.12152106536559686,
+        "se": 0.004234067692239056,
+        "r2": 0.3882057754197217,
+        "rmse_rad": 0.2016466882375012,
+        "se_rad": 0.003946198155894527,
+        "r2_rad": 0.9358258627248708
+      },
+      "pact_d": {
+        "rmse": 0.01320282203365089,
+        "se": 0.0002368408767463359,
+        "r2": 0.9927783608987193,
+        "rmse_rad": 3.2234129729218495,
+        "se_rad": 0.08517338755800458,
+        "r2_rad": -15.398714080450308
+      },
+      "pact_d_minus_hold": -0.10831824333194597,
+      "pact_d_minus_hold_se": 0.004317989422017063
+    },
+    "digit": {
+      "held_out": false,
+      "view": 9,
+      "controlled_joints": 26,
+      "test_samples": 34905,
+      "captures": {
+        "logs/pact/teachers/digit_prec_probes.npz": 142305,
+        "logs/pact/teachers/digit_prec_train.npz": 95315
+      },
+      "label_variance_rad2": 0.01632526144385338,
+      "label_variance_torque": 0.0037105546798557043,
+      "hold": {
+        "rmse": 0.051636306670419026,
+        "se": 0.003222113508123343,
+        "r2": 0.2814259479261436,
+        "rmse_rad": 0.11060931826493219,
+        "se_rad": 0.007204976114992929,
+        "r2_rad": 0.2505834293069884
+      },
+      "pact_d": {
+        "rmse": 0.003635077482006795,
+        "se": 0.00010840195481317844,
+        "r2": 0.996438864634224,
+        "rmse_rad": 0.00769237174264642,
+        "se_rad": 0.0002345469869481332,
+        "r2_rad": 0.9963753972515642
+      },
+      "pact_d_minus_hold": -0.04800122918841223,
+      "pact_d_minus_hold_se": 0.0031636312536008956
+    },
+    "h1": {
+      "held_out": true,
+      "view": 9,
+      "controlled_joints": 19,
+      "test_samples": 34905,
+      "captures": {
+        "logs/pact/teachers/h1_prec_probes.npz": 142305,
+        "logs/pact/teachers/h1_prec_train.npz": 95317
+      },
+      "label_variance_rad2": 0.1360257863998413,
+      "label_variance_torque": 0.014219792559742928,
+      "hold": {
+        "rmse": 0.07963718832155069,
+        "se": 0.004815316896877375,
+        "r2": 0.5539961787709585,
+        "rmse_rad": 0.17903308678280516,
+        "se_rad": 0.007686491619394391,
+        "r2_rad": 0.7643619962719104
+      },
+      "pact_d": {
+        "rmse": 0.26685283691688083,
+        "se": 0.006265254149093373,
+        "r2": -4.007839335473966,
+        "rmse_rad": 1.2314779951434438,
+        "se_rad": 0.026316225923661184,
+        "r2_rad": -10.148900984780035
+      },
+      "pact_d_minus_hold": 0.18721564859533013,
+      "pact_d_minus_hold_se": 0.008111148048458486
+    }
+  },
+  "proceed": false
+}

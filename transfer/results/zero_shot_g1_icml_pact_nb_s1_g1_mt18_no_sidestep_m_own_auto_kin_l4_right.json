@@ -1,0 +1,172 @@
+{
+  "criteria": {
+    "speed_ratio_min": 0.9,
+    "fall_rate_excess_max": 0.02,
+    "signature_tolerance": 0.1
+  },
+  "use_ratio_max": 0.5,
+  "settle_steps": 100,
+  "runs": {
+    "teacher": {
+      "file": "g1/rollouts/base_sidestep_play_right.npz",
+      "driver": "teacher",
+      "steps_by_envs": [
+        900,
+        32
+      ],
+      "episodes": 64,
+      "falls": 0,
+      "fall_rate": 0.0,
+      "forward_speed": -0.014346409300167996,
+      "commanded_speed": 0.0,
+      "on_policy_disagreement_mse": 0.0,
+      "teacher_action_variance": 0.09651951491832733,
+      "signature": {
+        "speed": 0.12331876252865988,
+        "froude": 0.015207517191600007,
+        "stride_period": 2.1612316672521437,
+        "stride_length": 0.26652041474328675,
+        "duty_factor": [
+          0.7959375,
+          0.8031597222222222
+        ],
+        "dcm_at_touchdown": [
+          [
+            -0.00495541237241988,
+            -0.3787696301918056
+          ],
+          [
+            -0.10841510696392954,
+            0.1359716236984472
+          ]
+        ],
+        "asymmetry": 0.18629175591468825,
+        "touchdowns": 2020,
+        "contact_threshold": 0.05
+      },
+      "stride_period_by_threshold": {
+        "0.01": 2.2220216511498485,
+        "0.05": 2.1612316672521437,
+        "0.10": 1.9517297169466714,
+        "0.20": 1.6450038059811976
+      },
+      "weight_shift_rhythm": {
+        "period": 0.897689986071347,
+        "power_share": 0.15788442250334264
+      },
+      "velocity_unit": 2.534040251251619
+    },
+    "encoder": {
+      "file": "g1/rollouts/zs_icml_pact_nb_s1_g1_mt18_no_sidestep_m_own_auto_kin_right_encoder.npz",
+      "driver": "logs\\rsl_rl\\g1_track\\2026-11-21_21-31-02_contactprec_g1\\exported\\model_10190_sym.pt",
+      "steps_by_envs": [
+        900,
+        32
+      ],
+      "episodes": 85,
+      "falls": 39,
+      "fall_rate": 0.4588235294117647,
+      "forward_speed": 0.018024111439618264,
+      "commanded_speed": 0.0,
+      "on_policy_disagreement_mse": 0.718582034111023,
+      "teacher_action_variance": 11.128908157348633,
+      "signature": {
+        "speed": 0.1409232878993214,
+        "froude": 0.019859373072355028,
+        "stride_period": 0.9937752495995571,
+        "stride_length": 0.14004607560653837,
+        "duty_factor": [
+          0.4876736111111111,
+          0.6877777777777778
+        ],
+        "dcm_at_touchdown": [
+          [
+            0.02449624197074783,
+            -0.36954018590593196
+          ],
+          [
+            -0.06284764539520522,
+            0.07736985280894883
+          ]
+        ],
+        "asymmetry": 0.18222196639051144,
+        "touchdowns": 4321,
+        "contact_threshold": 0.05
+      },
+      "stride_period_by_threshold": {
+        "0.01": 1.017360095144381,
+        "0.05": 0.9937752495995571,
+        "0.10": 0.969386263315515,
+        "0.20": 0.9250925673928543
+      },
+      "weight_shift_rhythm": {
+        "period": 0.9244867020734766,
+        "power_share": 0.12405703819855018
+      },
+      "velocity_unit": 2.534040251251619,
+      "contract_use": {
+        "median_error_own_plan": 12.536331176757812,
+        "median_error_other_plan": 216.87307739257812,
+        "mean_error_own_plan": 918.1856079101562,
+        "ratio": 0.05780491977930069,
+        "rule": "median own / median other < 0.5",
+        "passes": true
+      },
+      "asked": {
+        "forward_speed": 0.012262281837691675,
+        "signature": {
+          "speed": 0.12668121070944613,
+          "froude": 0.01604812914681109,
+          "stride_period": 0.7712813742717002,
+          "stride_length": 0.09770685829038443,
+          "duty_factor": [
+            0.5408787541713015,
+            0.7214613459399333
+          ],
+          "dcm_at_touchdown": [
+            [
+              0.011625033637529272,
+              -0.41744741453775236
+            ],
+            [
+              -0.08178399777340528,
+              0.007410424867379681
+            ]
+          ],
+          "asymmetry": 0.25380215556077135,
+          "touchdowns": 5466,
+          "contact_threshold": 0.05
+        },
+        "median_error_by_field": {
+          "height": 4.400033950805664,
+          "com_velocity": 3.6020846366882324,
+          "gravity": 7.72413969039917,
+          "base_angular_velocity": 6.714992523193359,
+          "foot_position": 30.83869743347168,
+          "foot_velocity": 17.72284507751465,
+          "foot_load": 5.5451836585998535,
+          "angular_momentum": 7.211395740509033,
+          "progress": 1.9636129140853882
+        },
+        "generator_share": {
+          "stride_length": 0.6333982206034912,
+          "stride_period": 0.643128783480981,
+          "duty_factor_0": 0.32045072110397926,
+          "duty_factor_1": 0.10172120690544816
+        }
+      },
+      "verdict": {
+        "speed_ratio": -1.256350008040493,
+        "fall_rate_excess": 0.4588235294117647,
+        "signature_deviation": {
+          "stride_length": 0.4745390301848691,
+          "stride_period": 0.5401810621889168,
+          "duty_factor_0": 0.38729660166644847,
+          "duty_factor_1": 0.14366002334529412
+        },
+        "passes": false,
+        "supplementary_rhythm_deviation": 0.02985074626865657
+      }
+    }
+  }
+}

@@ -54,7 +54,7 @@ MODES = {
 }
 
 
-def _configure_env(body: str, mode: str) -> tuple[str, float, float, float]:
+def _configure_env(body: str, mode: str, upright_height: str | None = None) -> tuple[str, float, float, float]:
     """Export the exact deployed L4 tracking-task env vars before AppLauncher/gym.make."""
     from body_conditions import resolve
 
@@ -74,6 +74,8 @@ def _configure_env(body: str, mode: str) -> tuple[str, float, float, float]:
     os.environ["HUMANOID_CONTRACT"] = str(task_gen)
     os.environ["HUMANOID_OBSERVE_UNITS"] = str(own_contract)
     os.environ["HUMANOID_LOAD_SPACE"] = str(cond.get("HUMANOID_LOAD_SPACE") or "log")
+    if upright_height is not None:
+        os.environ["HUMANOID_UPRIGHT_HEIGHT"] = upright_height
     if cond.get("HUMANOID_POSTURE_CONTRACT"):
         os.environ["HUMANOID_POSTURE_CONTRACT"] = str(cond["HUMANOID_POSTURE_CONTRACT"])
     else:
@@ -84,10 +86,13 @@ def _configure_env(body: str, mode: str) -> tuple[str, float, float, float]:
     return info["play_task"], float(info["unit"]), float(info["speed_scale"]), float(info["turn_scale"])
 
 
-parser = argparse.ArgumentParser(description="Render a closed-loop PACT simulation video clip.")
+parser = argparse.ArgumentParser(description="Render a closed-loop PACT or teacher simulation video clip.")
 parser.add_argument("--body", required=True, choices=("g1", "nao", "h1", "cassie", "digit"))
 parser.add_argument("--mode", required=True, choices=tuple(MODES.keys()))
-parser.add_argument("--pact-model", type=Path, required=True)
+parser.add_argument("--driver", choices=("pact", "teacher"), default="pact")
+parser.add_argument("--pact-model", type=Path, default=None)
+parser.add_argument("--teacher-policy", type=Path, default=None, help="Override TorchScript teacher path.")
+parser.add_argument("--upright-height", choices=("0", "1"), default=None, help="Set HUMANOID_UPRIGHT_HEIGHT.")
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--preview-png", type=Path, default=None)
 parser.add_argument("--frames", type=int, default=125, help="Output video frames (125 @ 25 fps = 5.0 s).")
@@ -105,7 +110,9 @@ AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.enable_cameras = True
 
-PLAY_TASK, LEG_LENGTH, SPEED_SCALE, TURN_SCALE = _configure_env(args_cli.body, args_cli.mode)
+PLAY_TASK, LEG_LENGTH, SPEED_SCALE, TURN_SCALE = _configure_env(
+    args_cli.body, args_cli.mode, args_cli.upright_height
+)
 
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
@@ -227,12 +234,26 @@ def main() -> int:
     device = inner.device
     robot = inner.scene["robot"]
     term = inner.command_manager.get_term(COMMAND)
-    print(f"[demo] loading PACT model {args_cli.pact_model} for {args_cli.body} ({args_cli.mode})...")
-    pact = _make_pact(inner, term, robot, args_cli.body, args_cli.pact_model)
-    print("[demo] PACT driver ready.")
+    if args_cli.driver == "teacher":
+        from body_conditions import resolve
+
+        t_policy = args_cli.teacher_policy or Path(resolve(args_cli.body)["policy"])
+        print(f"[demo] loading PPO teacher {t_policy} for {args_cli.body} ({args_cli.mode})...")
+        teacher_jit = torch.jit.load(str(t_policy), map_location=device).eval()
+        pact = None
+        print("[demo] PPO teacher ready.")
+    else:
+        if args_cli.pact_model is None:
+            raise ValueError("--driver pact requires --pact-model")
+        print(f"[demo] loading PACT model {args_cli.pact_model} for {args_cli.body} ({args_cli.mode})...")
+        pact = _make_pact(inner, term, robot, args_cli.body, args_cli.pact_model)
+        teacher_jit = None
+        print("[demo] PACT driver ready.")
 
     def act(obs):
         with torch.inference_mode():
+            if teacher_jit is not None:
+                return teacher_jit(obs["policy"])
             return pact(
                 obs["policy"],
                 robot.data.joint_pos,
@@ -242,6 +263,13 @@ def main() -> int:
                 robot.data.root_ang_vel_b,
             )
 
+    registry = json.loads((_REPO_ROOT / "transfer/bodies/bodies.json").read_text("utf-8"))
+    body_entry = registry[args_cli.body]
+    j_names = list(robot.joint_names)
+    yaw_ids = [j_names.index(n) for n in body_entry.get("hip_yaw_joints", []) if n in j_names]
+    roll_ids = [j_names.index(n) for n in body_entry.get("hip_roll_joints", []) if n in j_names]
+    knee_ids = [i for i, n in enumerate(j_names) if "knee" in n.lower()]
+
     cx_L, cy_L, cz_L = MODES[args_cli.mode]["cam_offset_L"]
     best_frames: list[np.ndarray] = []
     best_falls = 999
@@ -250,14 +278,15 @@ def main() -> int:
         seed_now = args_cli.seed + attempt
         torch.manual_seed(seed_now)
         obs, _ = env.reset(seed=seed_now)
-        pact.reset(torch.tensor([0], device=device))
+        if pact is not None:
+            pact.reset(torch.tensor([0], device=device))
 
         nominal_z = float(robot.data.root_pos_w[0, 2].detach().cpu())
         print(f"[demo] attempt={attempt + 1} seed={seed_now}: settling {args_cli.settle_steps} steps...")
         # Settle into periodic gait.
         for _ in range(args_cli.settle_steps):
             obs, _, term_t, trunc_t, _ = env.step(act(obs))
-            if bool((term_t | trunc_t)[0]):
+            if bool((term_t | trunc_t)[0]) and pact is not None:
                 pact.reset(torch.tensor([0], device=device))
 
         base0 = robot.data.root_pos_w[0].detach()
@@ -271,18 +300,22 @@ def main() -> int:
         frames: list[np.ndarray] = []
         falls = 0
         vels = []
+        q_hist = []
+        h_hist = []
         for idx in range(args_cli.frames + 1):
             for _ in range(args_cli.frame_stride):
                 obs, _, term_t, trunc_t, _ = env.step(act(obs))
                 if bool(term_t[0]):
                     falls += 1
-                if bool((term_t | trunc_t)[0]):
+                if bool((term_t | trunc_t)[0]) and pact is not None:
                     pact.reset(torch.tensor([0], device=device))
 
             base = robot.data.root_pos_w[0].detach()
             quat = robot.data.root_quat_w[0].detach()
             vel = robot.data.root_lin_vel_b[0].detach().cpu().numpy()
             vels.append(vel)
+            q_hist.append(robot.data.joint_pos[0].detach().cpu().numpy())
+            h_hist.append(float(base[2].detach().cpu()) / LEG_LENGTH)
             yaw = torch.atan2(
                 2.0 * (quat[0] * quat[3] + quat[1] * quat[2]),
                 1.0 - 2.0 * (quat[2] ** 2 + quat[3] ** 2),
@@ -316,10 +349,16 @@ def main() -> int:
                 print(f"[demo] captured frame {idx}/{args_cli.frames} (falls={falls})")
 
         mean_v = np.mean(vels, axis=0)
+        q_arr = np.degrees(np.asarray(q_hist))
+        yaw_deg = np.median(np.abs(q_arr[:, yaw_ids])) if yaw_ids else float("nan")
+        roll_deg = np.median(np.abs(q_arr[:, roll_ids])) if roll_ids else float("nan")
+        knee_deg = np.median(q_arr[:, knee_ids]) if knee_ids else float("nan")
+        med_h = float(np.median(h_hist))
         print(
             f"[demo] body={args_cli.body} mode={args_cli.mode} attempt={attempt + 1} seed={seed_now} "
             f"falls={falls} mean_vel_b=({mean_v[0]:+.2f}, {mean_v[1]:+.2f}) m/s "
-            f"(cmd=({vx:+.2f}, {vy:+.2f}) m/s)"
+            f"(cmd=({vx:+.2f}, {vy:+.2f}) m/s) "
+            f"| |hip_yaw|={yaw_deg:.1f}deg |hip_roll|={roll_deg:.1f}deg knee={knee_deg:.1f}deg root_z/L={med_h:.3f}"
         )
         if falls < best_falls:
             best_falls = falls

@@ -83,6 +83,12 @@ PROCEDURAL_DUTY = (
 the family's, "0.55,0.95" restricts it to walks."""
 CONTACT_REWARD = float(os.environ.get("HUMANOID_CONTACT_REWARD", "0"))
 """Weight of the plan's contact schedule in the reward (``tracking/contact_reward.py``); 0: off."""
+HIP_YAW_WEIGHT = float(os.environ.get("HUMANOID_HIP_YAW_WEIGHT", "0.50"))
+"""L1 deviation penalty on hip yaw / internal-rotation joints (null-space of foot position in z*)."""
+HIP_ROLL_WEIGHT = float(os.environ.get("HUMANOID_HIP_ROLL_WEIGHT", "0.15"))
+"""L1 deviation penalty on hip roll / abduction joints to prevent excessive splay."""
+UPRIGHT_HEIGHT = os.environ.get("HUMANOID_UPRIGHT_HEIGHT", "1") == "1"
+"""Track vertical contract oscillations around each body's natural upright CoM height when taller than G1."""
 CURRICULUM_MODE = os.environ.get("HUMANOID_CURRICULUM", "0")
 """Draw the procedural plans by the tracker's contact error (``latent/curriculum.py``): "1" by
 its disagreement, "bias" by its signed contact error, "gait" by its largest relative duty
@@ -124,7 +130,7 @@ def body_posture(body: str, contract: str = POSTURE_CONTRACT) -> dict[str, float
     tracker = entry["tracker"]
     names = card["joints"]["names"]
     posture = dict(zip(names, card["joints"]["default_pos"], strict=True))
-    if tracker["posture"] == "crouch":
+    if tracker["posture"] == "crouch" and not UPRIGHT_HEIGHT:
         import torch
 
         saved = torch.load(contract, map_location="cpu", weights_only=False)
@@ -132,6 +138,22 @@ def body_posture(body: str, contract: str = POSTURE_CONTRACT) -> dict[str, float
         chains = [tuple(chain) for chain in tracker["sagittal_chains"]]
         posture.update(sagittal_crouch(card, chains, target, leg_length=card["leg_length"]))
     return posture
+
+
+def body_com_z_offset(body: str, posture: dict[str, float], contract: str = POSTURE_CONTRACT) -> float:
+    """Excess natural standing CoM height above the contract mean, in leg lengths (0 if lower)."""
+    if not UPRIGHT_HEIGHT:
+        return 0.0
+    import torch
+
+    entry, card = registry_entry(body)
+    leg_length = float(entry.get("leg_length_unit", card["leg_length"]))
+    kin = CardKinematics(card)
+    q = [posture[name] for name in kin.joint_names]
+    com_z = float(kin.com(q)[2] - kin.soles(q)[:, 2].min())
+    saved = torch.load(contract, map_location="cpu", weights_only=False)
+    target = float(saved["generator"]["skill_norm.mean"][0])
+    return max(0.0, com_z / leg_length - target)
 
 
 def base_height(body: str, posture: dict[str, float]) -> float:
@@ -186,6 +208,16 @@ class BodyTrackObservationsCfg:
 class BodyTrackRewards(RewardsCfg):
     termination_penalty = RewTerm(func=mdp.is_terminated, weight=-200.0)
     joint_deviation_free = RewTerm(func=mdp.joint_deviation_l1, weight=-0.1, params={})
+    joint_deviation_hip_yaw = (
+        RewTerm(func=mdp.joint_deviation_l1, weight=-HIP_YAW_WEIGHT, params={})
+        if HIP_YAW_WEIGHT > 0.0
+        else None
+    )
+    joint_deviation_hip_roll = (
+        RewTerm(func=mdp.joint_deviation_l1, weight=-HIP_ROLL_WEIGHT, params={})
+        if HIP_ROLL_WEIGHT > 0.0
+        else None
+    )
     contract = RewTerm(
         func=contract_likelihood,
         weight=1.0,
@@ -259,6 +291,7 @@ class BodyTrackEnvCfg(LocomotionVelocityRoughEnvCfg):
             sole_points=[list(card["foot"][f]["sole_point_link"]) for f in feet],
             sole_corners=[_sole_corners(card["foot"][f]) for f in feet],
             leg_length=leg_length,
+            com_z_offset=body_com_z_offset(self.body, posture),
             flow_solver="midpoint",
             flow_steps=8,
             half_precision=True,
@@ -315,6 +348,14 @@ class BodyTrackEnvCfg(LocomotionVelocityRoughEnvCfg):
             )
         else:
             rewards.joint_deviation_free = None
+        if rewards.joint_deviation_hip_yaw is not None:
+            rewards.joint_deviation_hip_yaw.params["asset_cfg"] = SceneEntityCfg(
+                "robot", joint_names=list(entry["hip_yaw_joints"])
+            )
+        if rewards.joint_deviation_hip_roll is not None:
+            rewards.joint_deviation_hip_roll.params["asset_cfg"] = SceneEntityCfg(
+                "robot", joint_names=list(entry["hip_roll_joints"])
+            )
 
         # Terminations: a fall, or a body that has left the task.
         self.terminations.base_contact.params["sensor_cfg"].body_names = tracker["fall_contact"]

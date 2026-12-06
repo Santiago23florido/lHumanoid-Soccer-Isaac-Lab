@@ -1,0 +1,80 @@
+{
+  "gate": "G-N3",
+  "added": {
+    "body": "nao",
+    "arm": "etune",
+    "probes": [
+      38
+    ],
+    "train_samples": 2685
+  },
+  "config": {
+    "bodies": "g1,nao,h1,cassie,digit",
+    "hold_out": "nao",
+    "captures": "logs/pact/teachers/{body}_{variant}_probes.npz",
+    "dagger": "logs/pact/teachers/{body}_{variant}_train.npz",
+    "dagger_stride": "2",
+    "min_duty": "0.55",
+    "init": "logs/icml/models/loo_pact_d_nao_s2.pt",
+    "contracts": "g1=walk_dagger3e,nao=walk_dagger2e,h1=walk_dagger3e,cassie=walk_dagger3e,digit=walk_dagger3e",
+    "history": "4",
+    "stride": "1",
+    "width": "256",
+    "steps": "2000",
+    "batch": "512",
+    "lr": "None",
+    "adapt": "etune",
+    "probes": "1",
+    "anchor_weight": "None",
+    "no_impedance_anchor": "False",
+    "decoupled_anchor": "mgl",
+    "labels": "",
+    "mirror": "True",
+    "seed": "2",
+    "bootstrap": "2000",
+    "arms": "hold,pact_d",
+    "device": "cuda",
+    "output": "transfer/results/icml_adapt_pact_d_nao_etune_k1_s2.json",
+    "save": "logs/icml/models/adapt_pact_d_nao_etune_k1_s2.pt"
+  },
+  "parameters": {
+    "pact_d/tuned": 13824,
+    "pact_d": 11853457
+  },
+  "train_seconds": {
+    "pact_d": 61.1
+  },
+  "label_scale_rad": 3.4731903076171875,
+  "bodies": {
+    "nao": {
+      "held_out": true,
+      "view": 4,
+      "controlled_joints": 19,
+      "test_samples": 34905,
+      "captures": {
+        "logs/pact/teachers/nao_prec_probes.npz": 142305,
+        "logs/pact/teachers/nao_prec_train.npz": 95314
+      },
+      "label_variance_rad2": 0.05823758244514465,
+      "label_variance_torque": 0.2893213927745819,
+      "hold": {
+        "rmse": 0.5312994895368653,
+        "se": 0.013491691646428747,
+        "r2": 0.02434050627239448,
+        "rmse_rad": 0.20133292077386472,
+        "se_rad": 0.008841254498192733,
+        "r2_rad": 0.3039727674068601
+      },
+      "pact_d": {
+        "rmse": 0.39424179906640205,
+        "se": 0.009661434193291898,
+        "r2": 0.46278914896608625,
+        "rmse_rad": 0.19281730077767512,
+        "se_rad": 0.00629276085719828,
+        "r2_rad": 0.3616061810658354
+      },
+      "pact_d_minus_hold": -0.1370576904704633,
+      "pact_d_minus_hold_se": 0.01593936849871879
+    }
+  }
+}

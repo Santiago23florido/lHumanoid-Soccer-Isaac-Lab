@@ -26,12 +26,16 @@ DO_SUBMIT=0
 AFTER_JOB=""
 ARRAY_CONC=0
 SAFETY_MIN=15
+FILTER_REGEX=""
+WAVE_SUFFIX=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --submit) DO_SUBMIT=1; shift ;;
         --after) AFTER_JOB="$2"; shift 2 ;;
         --array) ARRAY_CONC="$2"; shift 2 ;;
         --safety-min) SAFETY_MIN="$2"; shift 2 ;;
+        --filter) FILTER_REGEX="$2"; shift 2 ;;
+        --tag) WAVE_SUFFIX="_$2"; shift 2 ;;
         *) echo "Unknown flag: $1" >&2; exit 2 ;;
     esac
 done
@@ -44,23 +48,27 @@ mkdir -p "$OUT_DIR" "$PROV_DIR"
 
 cd "$REPO_ROOT"
 PYTHON="$VENV_DIR/bin/python"
-WAVE_TAG="${WAVE_GROUPS//,/_}"
+WAVE_TAG="${WAVE_GROUPS//,/_}${WAVE_SUFFIX}"
 TASK_JSON="$OUT_DIR/wave_${WAVE_TAG}_tasks.json"
 
-"$PYTHON" - "$WAVE_GROUPS" "$TASK_JSON" <<'PY'
-import json, sys
+"$PYTHON" - "$WAVE_GROUPS" "$TASK_JSON" "$FILTER_REGEX" <<'PY'
+import json, re, sys
 from pathlib import Path
 sys.path.insert(0, "transfer/scripts")
 import icml_runs
 
 groups = [g.strip() for g in sys.argv[1].split(",") if g.strip()]
 out_path = Path(sys.argv[2])
+pattern = re.compile(sys.argv[3]) if sys.argv[3] else None
 order = {g: i for i, g in enumerate(groups)}
-jobs = [j for j in icml_runs.runnable(icml_runs.manifest()) if j.kind == "offline" and j.group in order]
+jobs = [
+    j for j in icml_runs.runnable(icml_runs.manifest())
+    if j.kind == "offline" and j.group in order and (pattern is None or pattern.search(j.id))
+]
 jobs.sort(key=lambda j: (order[j.group], j.id))
 payload = [{"id": j.id, "group": j.group, "command": j.command, "outputs": j.outputs, "laptop_hours": j.hours} for j in jobs]
 out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-print(f"wave[{','.join(groups)}]: {len(payload)} runnable offline jobs written to {out_path}")
+print(f"wave[{','.join(groups)}] filter={sys.argv[3] or '*'}: {len(payload)} runnable offline jobs written to {out_path}")
 PY
 
 COUNT="$("$PYTHON" -c "import json; print(len(json.load(open('$TASK_JSON'))))")"
@@ -152,6 +160,16 @@ for idx in indices:
     ended_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     all_exist = all(Path(o).exists() for o in outputs)
     status = "done" if (rc == 0 and all_exist) else "failed"
+    # Quota guard: scaling/ and adapt/ write ~45 MB .pt checkpoints that are NOT manifest outputs;
+    # prune them immediately once the JSON result is verified so NFS $HOME never grows unbounded.
+    if status == "done" and task["group"] in ("scaling", "adapt"):
+        import shlex
+        toks = shlex.split(task["command"])
+        if "--save" in toks:
+            save_path = Path(toks[toks.index("--save") + 1])
+            if save_path.exists() and str(save_path) not in outputs:
+                save_path.unlink(missing_ok=True)
+                print(f"[PRUNE] removed non-output checkpoint {save_path}")
 
     prov = {
         "job_id": job_id,

@@ -1,0 +1,95 @@
+{
+  "gate": "G-N3",
+  "added": {
+    "body": "cassie",
+    "arm": "full",
+    "probes": [
+      1,
+      6,
+      11,
+      14,
+      17,
+      25,
+      27,
+      30,
+      34,
+      35,
+      38,
+      41,
+      49,
+      50,
+      51,
+      67
+    ],
+    "train_samples": 42960
+  },
+  "config": {
+    "bodies": "g1,nao,h1,cassie,digit",
+    "hold_out": "cassie",
+    "captures": "logs/pact/teachers/{body}_{variant}_probes.npz",
+    "dagger": "logs/pact/teachers/{body}_{variant}_train.npz",
+    "dagger_stride": "2",
+    "min_duty": "0.55",
+    "init": "logs/icml/models/loo_urma_d_cassie_s1.pt",
+    "contracts": "g1=walk_dagger3e,nao=walk_dagger2e,h1=walk_dagger3e,cassie=walk_dagger3e,digit=walk_dagger3e",
+    "history": "4",
+    "stride": "1",
+    "width": "256",
+    "steps": "2000",
+    "batch": "512",
+    "lr": "None",
+    "adapt": "full",
+    "probes": "16",
+    "anchor_weight": "None",
+    "no_impedance_anchor": "False",
+    "decoupled_anchor": "mgl",
+    "labels": "",
+    "mirror": "True",
+    "seed": "1",
+    "bootstrap": "2000",
+    "arms": "hold,urma_d",
+    "device": "cuda",
+    "output": "transfer/results/icml_adapt_urma_d_cassie_full_k16_s1.json",
+    "save": "logs/icml/models/adapt_urma_d_cassie_full_k16_s1.pt"
+  },
+  "parameters": {
+    "urma_d/tuned": 9889446,
+    "urma_d": 9889446
+  },
+  "train_seconds": {
+    "urma_d": 11.3
+  },
+  "label_scale_rad": 2.1085383892059326,
+  "bodies": {
+    "cassie": {
+      "held_out": true,
+      "view": 9,
+      "controlled_joints": 12,
+      "test_samples": 34905,
+      "captures": {
+        "logs/pact/teachers/cassie_sole_probes.npz": 142305,
+        "logs/pact/teachers/cassie_sole_train.npz": 95316
+      },
+      "label_variance_rad2": 0.6336101293563843,
+      "label_variance_torque": 0.02413780428469181,
+      "hold": {
+        "rmse": 0.12152106536559686,
+        "se": 0.004234067692239056,
+        "r2": 0.3882057754197217,
+        "rmse_rad": 0.2016466882375012,
+        "se_rad": 0.003946198155894527,
+        "r2_rad": 0.9358258627248708
+      },
+      "urma_d": {
+        "rmse": 0.03202955164159519,
+        "se": 0.0015357807914841213,
+        "r2": 0.9574985280369415,
+        "rmse_rad": 3.5832751775726854,
+        "se_rad": 0.08744061550628707,
+        "r2_rad": -19.264608031409338
+      },
+      "urma_d_minus_hold": -0.08949151372400166,
+      "urma_d_minus_hold_se": 0.004702537528443979
+    }
+  }
+}

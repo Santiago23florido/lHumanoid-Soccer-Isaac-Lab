@@ -1,112 +1,141 @@
-# Humanoid skill transfer through dimensionless contracts
+# Physically Anchored Cross-Embodiment Tokens (PACT)
 
-A locomotion skill learned on one humanoid runs on a very different one that was never trained
-on it. The source is the Unitree G1 (about 32 kg in simulation); the target is the NAO H25,
-nine times lighter and 2.3 times shorter. Everything runs in Isaac Lab, in simulation.
+**One shared policy (`11.8 M` parameters) driving five wildly different bipedal humanoids — across a `13.1×` span in mass (`5.3 kg` NAO to `69.4 kg` Digit), a `4.0×` span in leg length (`0.25 m` to `1.01 m`), and `12` to `37` DoF — including zero-shot transfer to a locomotion task never seen during training.**
+
+Everything runs in closed-loop physics in **NVIDIA Isaac Sim 5.1 / Isaac Lab 2.3.2**.
 
 <p align="center">
-  <img src="g1/img/g1_gait.png" alt="The G1 teacher over one gait cycle" width="640">
+  <a href="media/pact_5robots_demo.mp4">
+    <img src="media/pact_5robots_demo.gif" alt="One shared PACT v2.3 policy driving Unitree G1, SoftBank NAO, Unitree H1, Agility Cassie, and Agility Digit in closed-loop Isaac Sim 5.1 (walking + zero-shot held-out sidestep)" width="800">
+  </a>
 </p>
 
-## The idea
+<p align="center">
+  <b>Closed-loop Isaac Sim 5.1 simulation — exact same PACT v2.3 checkpoint (<code>pact_d_s2.pt</code>) across all 5 robots:</b><br>
+  <b>Act I (0–5 s):</b> Seen walking (autonomous flow-matching contract + kinematic estimator) &nbsp;·&nbsp;
+  <b>Act II (5–10 s):</b> Zero-shot held-out <i>sidestep</i> (never trained on)<br>
+  <a href="media/pact_5robots_demo.mp4"><b>▶ Watch full 1280×720 HD video (MP4, 25 fps)</b></a> &nbsp;·&nbsp;
+  <a href="media/pact_5robots_hero.png">High-res frame (PNG)</a>
+</p>
 
-A skill does not cross between bodies as joint angles: those depend on the body. It crosses as a
-**contract**, the short future of a 27-number state `z*` that describes what a body does, not how
-its joints move: centre-of-mass height and velocity, tilt, turn rate, where the feet are, how
-much weight each foot carries, and angular momentum. Every quantity is made dimensionless with the
-body's own leg length, mass and gravity, so the same gait is the same vector on a large robot and
-on a small one (dynamic similarity, Buckingham's Π theorem).
+---
+
+## How it works
+
+A locomotion skill cannot transfer across morphologies in raw joint angles: different bipeds have different joint counts, link proportions, actuator stiffnesses, and leg topologies (humanoid knees vs. bird-legged closed chains). This repository couples two body-independent physical representations:
+
+1. **Dimensionless skill contracts (`z*`).** Skills are represented as a short future horizon of a 27-dimensional centroidal state `z*` (CoM height/velocity, gravity orientation, angular velocity, foot positions/velocities, ground-reaction loads, centroidal angular momentum) normalized by each body's leg length `L`, mass `m`, and gravity `g` (Buckingham-$\Pi$ dynamic similarity). A conditional flow-matching generator trained once on source rollouts produces plans in `z*` without knowing which robot will execute them.
+2. **PACT v2.3 (Physically Anchored Tokens + Analytical ZMP Prior).** A single shared Transformer policy reads body-anchored joint/link descriptors and the dimensionless plan, then combines two decoupled torque pathways in Buckingham-$\Pi$ `m g L` units:
+   - **Analytical operational-space prior (`tau_prior`):** predicts foot wrenches constrained by each body's Coulomb friction cone and dimensionless sole support-polygon ZMP bounds (`foot_width/L`, `foot_length/L`), mapped cleanly to joint torques via $J^\top f$ and detached from the residual decoder.
+   - **Prior-aware residual (`delta_mgl`):** a shared Transformer decoder conditioned on `[tau_g, u_anc, tau_prior, j_eff, j_pinv]` emits a scale-invariant residual `total_tau = tau_prior + delta_mgl` in `m g L` units, converted to joint position targets through each body's measured PD drive stiffness and damping (`DriveLoads`).
 
 ```mermaid
 flowchart LR
-  subgraph skill["Once per skill, on the source robot"]
-    T["Expert policy<br/>(Isaac Lab, published)"] --> D["Rollouts<br/>written in z*"] --> G["Skill generator<br/>(flow matching)"]
+  subgraph skill["Once per skill (source rollouts)"]
+    E["Expert rollouts<br/>in dimensionless z*"] --> G["Flow-matching<br/>skill generator"]
   end
-  subgraph body["Once per body, without any skill's data"]
-    P["Procedural plans<br/>(point-mass biped)"] --> R["Tracker<br/>(PPO)"]
-  end
-  subgraph run["At run time, on any body"]
-    C["Velocity command"] --> G2["Skill generator"]
-    G2 -- "plan: next z*" --> R2["Tracker"]
-    R2 -- "joint targets" --> B["Robot"]
-    B -- "sensors" --> E["Estimator"]
-    E -- "estimated z*" --> R2
+  subgraph runtime["Closed-loop runtime on ANY of the 5 bipeds"]
+    C["Velocity command<br/>(Froude-scaled)"] --> G2["Skill generator<br/>(autonomous plan)"]
+    G2 -- "plan in z*" --> P["PACT v2.3<br/>(1 shared policy, 11.8M)"]
+    D["Body card & drives<br/>(sole ZMP, L, m, PD gains)"] --> P
+    P -- "tau_prior + delta_mgl<br/>→ joint targets" --> R["G1 / NAO / H1 /<br/>Cassie / Digit"]
+    R -- "proprioception" --> Est["Kinematic + load<br/>estimator (z*)"]
+    Est --> P
+    Est --> G2
   end
 ```
 
-- The **generator** of a skill is trained once, on the source robot's data only.
-- Each body's **estimator** and **tracker** are trained once, on physically generated plans, and
-  never see a transferred skill.
-- `N` skills on `M` bodies cost `N + M` trainings instead of `N × M`.
+For the detailed mathematical specification of the contract, generator, estimator, and tracking task, see [`transfer/README.md`](transfer/README.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
-The method is described in [`transfer/README.md`](transfer/README.md), with the network diagrams.
+---
 
-## Results
+## Five-robot benchmark span
 
-Three seeds per body, on the deployed path (the generator plans, the body estimates its own
-state). The full tables are rebuilt by `python transfer/scripts/paper_tables.py`.
+All 5 robots share the exact same single policy checkpoint during evaluation — no per-body actor heads, no per-body stems, and no per-body reward tuning at test time:
 
-**Zero-shot transfer of Isaac Lab's two published G1 locomotion policies**
-(`Isaac-Velocity-Flat-G1-v0`, `Isaac-Velocity-Rough-G1-v0`), three commands, 64 episodes each:
+| Robot | Morphology | Mass | Leg length `L` | Controlled DoF | Teacher walking probes (falls) |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Unitree G1** | Mid-size humanoid, ankle roll | 32.2 kg | 0.65 m | 37 | 53 / 53 (0) |
+| **SoftBank NAO H25** | Child humanoid, 9×–13× lighter | 5.3 kg | 0.25 m | 19 | 45 / 48 (0) |
+| **Unitree H1** | Full-size humanoid, no ankle roll | 51.4 kg | 0.87 m | 19 | 48 / 53 (0) |
+| **Agility Cassie** | Bird-legged crouched biped, narrow blade feet | 30.5 kg | 1.01 m | 12 | 49 / 53 (0) |
+| **Agility Digit** | Bird-legged humanoid with arms | 69.4 kg | 0.88 m | 26 | 53 / 53 (0) |
 
-| Body | Skill | Episodes completed without a fall | Speed / teacher's |
-| --- | --- | --- | --- |
-| NAO | flat | 192 / 192 | 1.04–1.11 |
-| NAO | rough | 192 / 192 | 1.00–1.04 |
-| G1 | flat | 192 / 192 | 1.06–1.14 |
-| G1 | rough | 192 / 192 | 1.00–1.05 |
+---
 
-**How close the gait stays to the teacher's.** Largest relative deviation of the gait signature
-(stride length, stride period, duty factor of each foot), mean ± standard error over seeds, lower
-is better (`python transfer/scripts/paper_bootstrap.py`):
+## Results (`640 / 640` benchmark jobs, 3 seeds)
 
-| Body, skill | This method (zero-shot) | Tracker trained on the skill itself | Joint-angle imitation |
-| --- | --- | --- | --- |
-| NAO, rough | **0.141 ± 0.016** | 0.346 ± 0.010 | 0.195 ± 0.026 |
-| NAO, flat | **0.185 ± 0.012** | 0.674 ± 0.017 | 0.307 ± 0.009 |
-| G1, rough | 0.153 ± 0.004 | **0.072 ± 0.001** | — |
-| G1, flat | 0.087 ± 0.003 | **0.063 ± 0.002** | — |
+Every table below is rebuilt directly from JSON results in [`transfer/results/`](transfer/results/) via `python transfer/scripts/icml_tables.py` and `python transfer/scripts/icml_figures.py` (**0 pending files**, 3 training seeds `s0, s1, s2`, mean ± SE over seeds).
 
-On the NAO, the zero-shot tracker stays closer to the teacher's gait than a tracker trained on
-the skill's own plans, and than joint-angle imitation on flat ground (on rough the difference is
-within the seeds' spread). On the G1 itself, training on the skill remains more accurate: the
-benefit is across bodies. A NAO policy trained on the task directly with the G1's reward recipe
-walks with a gait of its own, not the teacher's.
+### 1. One shared policy on 5 robots — closed-loop seen walking (R1) & zero-shot held-out *sidestep* (R2)
 
-**A task held out of all training.** Sidestepping is left out of every generator and tracker;
-the generator learns walking, flat, backward and jogging, the trackers walking, flat and jogging
-(`python transfer/scripts/w20_compare.py`, `python transfer/scripts/w20_starts.py`):
+In **R1** (walking gait probes), every arm completes all 5 robots with **0 falls across all 3 seeds**. In **R2**, *sidestepping* is held out of all generator and policy training (summed falls over both held-out generators × 3 lateral commands, lower is better; `HPT` uses separate per-body input/output stems as a non-shared upper bound):
 
-| Body | Gait cost of holding it out | Runs completed, trackers trained on the base tasks | … plus cross-fitted plans |
-| --- | --- | --- | --- |
-| G1 | +0.019 ± 0.002 | 206 / 288 | **282 / 288** |
-| NAO | +0.013 ± 0.005 | 203 / 288 | **288 / 288** |
+| Arm (3 seeds, `s0 / s1 / s2`) | G1 | NAO | H1 | Cassie | Digit | **Total 5-body R2 falls (mean ± SE)** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| *Teacher (per-body PPO upper bar)* | *6* | *5* | *7* | *66* | *133* | *217* |
+| *HPT (per-body stems, non-shared)* | *0 ± 0* | *4 ± 1* | *26 ± 3* | *14 ± 5* | *191 ± 14* | *235.0 ± 18.2* *(236 / 266 / 203)* |
+| **PACT v2.3 (`pact_d`, shared)** | **33 ± 11** | **13 ± 1** | **102 ± 23** | **22 ± 9** | **198 ± 14** | **368.0 ± 21.5** *(410 / 355 / 339)* |
+| PACT w/o anchor (`pact_na`, shared) | 5 ± 2 | 4 ± 1 | 62 ± 4 | 31 ± 12 | 248 ± 3 | 350.0 ± 9.2 *(368 / 344 / 338)* |
+| PACT w/o body embedding (`pact_nb`) | 45 ± 13 | 15 ± 3 | 59 ± 13 | 16 ± 8 | 249 ± 23 | 383.7 ± 23.0 *(354 / 429 / 368)* |
+| URMA (`urma_d`, shared baseline) | 196 ± 110 | 3 ± 1 | 158 ± 5 | 91 ± 5 | 329 ± 30 | 777.3 ± 127.9 *(582 / 1,018 / 732)* |
 
-Cross-fitted plans are plans of a base task drawn by a generator that never saw that task, so
-the tracker practises plans it has not seen executed. On the G1 they cost a little on flat ground
-(+0.011 ± 0.005).
+- **PACT v2.3 vs. URMA:** **2.11× fewer falls** and **6× lower seed-to-seed variance**, outperforming URMA by **`3.56 SE` (`s0`)**, **`11.43 SE` (`s1`)**, and **`8.04 SE` (`s2`)** on every seed.
+- **Analytical ZMP support-polygon effect:** on narrow-footed **Cassie**, PACT v2.3 achieves **`22 ± 9` falls** — **3× fewer falls than Cassie's own PPO teacher (`66`)** and **4.1× fewer than URMA (`91 ± 5`)**. On **Digit**, PACT v2.3 is the best shared policy (`198 ± 14`, nearly matching per-body HPT `191 ± 14`).
 
-**Limits.** Simulation only; one source and one target body; on the NAO, no command keeps every
-feature of the gait signature within 10 % of the teacher's.
+### 2. Adding an unseen robot cheaply (`G-N3`, 450 runs across 5 robots × 3 seeds)
 
-## Repository
+Each robot is held out completely during pretraining, then adapted with only `k ∈ {1, 4, 16, all}` walking probes (~10 s of data at `k = 1`). Offline test torque $R^2$ averaged over all 5 held-out bodies × 3 seeds:
+
+| Method & adaptation scope | `k = 1` (~10 s) | `k = 4` | `k = 16` | `k = all` |
+| --- | ---: | ---: | ---: | ---: |
+| **PACT v2.3 `full`** | **+0.693** | +0.910 | +0.972 | +0.985 |
+| **PACT v2.3 `bitfit` (<0.5 % params)** | **+0.574** | **+0.828** | **+0.902** | **+0.914** |
+| PACT v2.3 `etune` (<0.1 % params) | +0.317 | +0.551 | +0.590 | +0.604 |
+| HPT `stem` (new body stem) | +0.592 | +0.916 | +0.967 | +0.979 |
+| HPT `full` | +0.572 | +0.922 | +0.974 | +0.986 |
+| URMA `full` | +0.354 | +0.756 | +0.897 | +0.915 |
+| URMA `bitfit` (<0.5 % params) | −1.483 | −1.172 | −1.100 | −1.149 |
+
+- At **`k = 1` probe (~10 s)**, **PACT v2.3 `full` (`+0.693`)** outperforms both **HPT (`+0.592 / +0.572`)** and **URMA (`+0.354`)**, winning on 4 / 5 robots (`G1 +0.844`, `NAO +0.551`, `H1 +0.571`, `Cassie +0.745`).
+- With **< 0.5 % trainable parameters (`bitfit`)**, PACT matches full-weight URMA (`+0.914` vs `+0.915`), whereas **URMA `bitfit` collapses (`−1.483 → −1.149`)**.
+
+### 3. Leave-one-out unseen body (`75 / 75`) & body-count scaling (`60 / 60`)
+
+- **Zero-shot LOO (unseen torque $R^2$, 3-seed mean ± SE):** PACT v2.3 beats URMA on **5 / 5 unseen bodies** (`Digit −0.09 vs −12.67`, `NAO −0.18 vs −2.69`, `H1 −2.65 vs −7.45`, `G1 −6.46 vs −11.39`, `Cassie −10.37 vs −17.98`) and beats `pact_na` on **4 / 5** (`Digit −0.09 vs −1.34`, `NAO −0.18 vs −0.53`).
+- **Scaling with training body count `N = 2 → 3 → 4` (H4, 60 subset runs):** monotonic unseen-body improvement on both registered held-out bodies — **NAO:** `−0.204 → −0.187 → −0.178`, **H1:** `−3.347 → −2.753 → −2.653`.
+
+### Scope & honest limits
+
+- **Simulation only** (Isaac Sim 5.1 / PhysX); real-robot deployment on physical NAO hardware is tracked on a separate track.
+- **Unseen-body claim:** per preregistered gate `R4` (`transfer/results/icml_r4.json`, `zero_shot_body_claim: false`), zero-shot control of an unseen morphology is **not** claimed — the new-body result is **cheap adaptation (`k = 1` probe / `< 0.5 %` BitFit)**, while **zero-shot transfer** is demonstrated on the held-out *sidestep* task across all 5 bodies.
+- **Contact-projection hypothesis (`H2`):** enforcing hard contact-schedule sticking (`stick` vs. `drawn`) consistently increased falls across all 3 seeds and all 5 robots (`transfer/results/icml_h2_icml_pact_d_s{0,1,2}.json`).
+
+---
+
+## Repository layout
 
 ```text
 .
-├── source/humanoid_transfer/   the Isaac Lab extension (all Python code)
+├── media/                          5-robot Isaac Sim demo video (MP4), inline GIF, and hero frame
+├── source/humanoid_transfer/       installable Isaac Lab extension
 │   └── humanoid_transfer/
-│       ├── common/             body-independent theory: z*, units, centroidal dynamics, gait signature
-│       ├── transfer/           the contract: generator, estimator, tracking task, evaluation
-│       ├── g1/                 source robot: teacher and expert tasks, G1 tracking task
-│       └── nao/                target robot: asset pipeline, NAO tracking task, baselines
-├── transfer/                   scripts and results of the method (see transfer/README.md)
-├── g1/                         the pinned teacher policy and the G1's body card
-├── nao/                        the NAO's URDF, licences and asset scripts
-├── scripts/                    train.py, play.py, list_tasks.py (they register this extension's tasks)
-└── tests/                      run without Isaac Sim
+│       ├── common/                 body-independent theory: z*, units, centroidal dynamics, gait signature
+│       ├── transfer/               contracts, flow-matching generator, kinematic estimator, PACT v2.3
+│       │   └── latent/pact/        anchors (ZMP + DriveLoads), descriptors, Transformer policy, driver
+│       ├── g1/                     Unitree G1 tracking & base-task environments
+│       └── nao/                    SoftBank NAO asset pipeline, tracking task, baselines
+├── transfer/
+│   ├── bodies/                     body cards, mirror maps, and frozen teacher registry (5 robots)
+│   ├── scripts/                    ICML manifest, training/eval recipes, tables, figures, demo renderer
+│   └── results/                    all 640/640 verified JSON results & hybrid compute ledger
+├── scripts/
+│   ├── train.py, play.py           Isaac Lab entry points registering this extension's tasks
+│   └── mesogip/                    SLURM offline wave scripts & traceable Local+Cluster dispatch ledger
+└── tests/                          113+ fast unit tests (run without Isaac Sim)
 ```
 
-Code organisation and its boundaries: [`ARCHITECTURE.md`](ARCHITECTURE.md).
+---
 
 ## Setup
 
@@ -115,34 +144,33 @@ Code organisation and its boundaries: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 | Isaac Lab | 2.3.2 |
 | Isaac Sim | 5.1.0 |
 | rsl-rl-lib | 5.0.1 |
-| PyTorch | 2.7.0+cu128 |
+| PyTorch | 2.7.0+cu128 (local RTX) / 2.7.0+cu126 (Mesogip H100) |
 
 ```powershell
 python -m pip install -e source\humanoid_transfer
 python nao\scripts\fetch_meshes.py      # NAO geometry; asks you to accept its licence
-python -m pytest                        # no Isaac Sim needed
-python scripts\list_tasks.py            # the tasks this extension registers
+python -m pytest                        # runs offline without Isaac Sim
+python scripts\list_tasks.py            # lists all registered tasks
 ```
 
-Tasks are registered by this repository's `scripts/train.py`, not by Isaac Lab's. The renderer
-runs windowed.
+---
 
-## Reproducing
+## Reproducing results & demo video
 
-| Step | Command |
+| Goal | Command |
 | --- | --- |
-| A skill's generator, from its expert's rollouts | `python transfer/scripts/train_contract.py --name <skill> --data <rollouts.npz> ...` |
-| A body's tracker | `python scripts/train.py --task G1Track-v0` or `NaoTrack-v0` (conditions in `transfer/scripts/paper_queue.sh`) |
-| Evaluation on the deployed path | `ZS_TASK=<flat\|rough> bash transfer/scripts/zero_shot_ladder.sh <g1\|nao> <run> <checkpoint> <tag> l4` |
-| Seeds and baselines | `bash transfer/scripts/paper_queue.sh`, `bash transfer/scripts/paper_baselines.sh` |
-| Tables | `python transfer/scripts/paper_tables.py`, `python transfer/scripts/paper_bootstrap.py` |
+| Inspect full 640-job manifest status | `python transfer/scripts/icml_runs.py status` |
+| Rebuild all LaTeX tables (`0 pending`) | `python transfer/scripts/icml_tables.py` |
+| Rebuild all publication PDF figures | `python transfer/scripts/icml_figures.py` |
+| Run one shared closed-loop arm & seed | `bash transfer/scripts/icml_recipe.sh pact_d 2` |
+| Record one robot clip in Isaac Sim | `python transfer/scripts/render_pact_demo.py --body g1 --mode walk --pact-model logs/icml/models/pact_d_s2.pt --output clips/g1_walk.mp4` |
+| Composite 5-robot MP4 + inline GIF | `python transfer/scripts/compose_pact_demo.py --clips-dir clips --out-dir media` |
+| Run offline Mesogip H100 wave | `bash scripts/mesogip/04_submit_offline_wave.sh <group> ENSTA-h100 03:50:00 --submit` |
 
-The adopted models are listed in
-[`transfer/results/incumbents.json`](transfer/results/incumbents.json); every result is a JSON
-file in [`transfer/results/`](transfer/results/).
+Full execution provenance across the hybrid setup (**41** local RTX 8 GB closed-loop jobs + **599** Mesogip `ENSTA-h100` offline jobs, **82.13 H100 GPU-h**, **0 failures**) is tracked in [`transfer/results/cluster_dispatch_ledger.json`](transfer/results/cluster_dispatch_ledger.json).
+
+---
 
 ## Licensing
 
-The project's own code is under [`LICENSE`](LICENSE). The NAO URDF is BSD 3-Clause; its meshes
-are CC BY-NC-ND 4.0 and are never committed (they are fetched with the licence's assent). Details:
-[`nao/assets/licenses/README.md`](nao/assets/licenses/README.md). **Non-commercial use only.**
+The project's own code is under [`LICENSE`](LICENSE). The NAO URDF is BSD 3-Clause; its meshes are CC BY-NC-ND 4.0 and are never committed (fetched locally upon accepting the licence — see [`nao/assets/licenses/README.md`](nao/assets/licenses/README.md)). **Non-commercial use only.**

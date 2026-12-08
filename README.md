@@ -119,6 +119,8 @@ Each robot is held out completely during pretraining, then adapted with only `k 
 ```text
 .
 ├── media/                          5-robot Isaac Sim demo video (MP4), inline GIF, and hero frame
+├── g1/                             source robot: body card, mirror map, pinned walking teacher, scripts
+├── nao/                            target robot: URDF, mesh licences & fetcher, baselines, scripts
 ├── source/humanoid_transfer/       installable Isaac Lab extension
 │   └── humanoid_transfer/
 │       ├── common/                 body-independent theory: z*, units, centroidal dynamics, gait signature
@@ -133,7 +135,8 @@ Each robot is held out completely during pretraining, then adapted with only `k 
 ├── scripts/
 │   ├── train.py, play.py           Isaac Lab entry points registering this extension's tasks
 │   └── mesogip/                    SLURM offline wave scripts & traceable Local+Cluster dispatch ledger
-└── tests/                          116 fast unit tests (run without Isaac Sim)
+├── tests/                          557 test functions in 71 files (run without Isaac Sim)
+└── tools/githooks/                 pre-push hook that blocks direct pushes to main (see CONTRIBUTING)
 ```
 
 ---

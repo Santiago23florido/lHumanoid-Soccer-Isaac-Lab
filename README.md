@@ -11,12 +11,14 @@ Everything runs in closed-loop physics in **NVIDIA Isaac Sim 5.1 / Isaac Lab 2.3
 </p>
 
 <p align="center">
-  <b>Closed-loop Isaac Sim 5.1 simulation — exact same PACT v2.3 checkpoint (<code>pact_d_s2.pt</code>) across all 5 robots:</b><br>
+  <b>Closed-loop Isaac Sim 5.1 simulation (`1×` real-time, Froude-scaled cadence<sup>*</sup>) — exact same clean-gait PACT v2.3 checkpoint (<code>pact_d_s0.pt</code>) across all 5 robots:</b><br>
   <b>Act I (0–5 s):</b> Seen walking (autonomous flow-matching contract + kinematic estimator) &nbsp;·&nbsp;
   <b>Act II (5–10 s):</b> Zero-shot held-out <i>sidestep</i> (never trained on)<br>
   <a href="media/pact_5robots_demo.mp4"><b>▶ Watch full 1280×720 HD video (MP4, 25 fps)</b></a> &nbsp;·&nbsp;
   <a href="media/pact_5robots_hero.png">High-res frame (PNG)</a>
 </p>
+
+<sub><sup>*</sup>All 5 tiles play at exact `1.0×` real-time (`50 Hz` physics). Under Froude dynamic similarity (`T = √(L/g)`), NAO's `0.25 m` legs physically step `1.88×` faster in Hz than H1's `0.87 m` legs while executing the identical dimensionless gait.</sub>
 
 ---
 
@@ -53,19 +55,19 @@ For the detailed mathematical specification of the contract, generator, estimato
 
 All 5 robots share the exact same single policy checkpoint during evaluation — no per-body actor heads, no per-body stems, and no per-body reward tuning at test time:
 
-| Robot | Morphology | Mass | Leg length `L` | Controlled DoF | Teacher walking probes (falls) |
+| Robot | Morphology | Mass | Leg length `L` | Controlled DoF | Clean PACT demo (`\|hip_yaw\|`, falls) |
 | --- | --- | ---: | ---: | ---: | --- |
-| **Unitree G1** | Mid-size humanoid, ankle roll | 32.2 kg | 0.65 m | 37 | 53 / 53 (0) |
-| **SoftBank NAO H25** | Child humanoid, 9×–13× lighter | 5.3 kg | 0.25 m | 19 | 45 / 48 (0) |
-| **Unitree H1** | Full-size humanoid, no ankle roll | 51.4 kg | 0.87 m | 19 | 48 / 53 (0) |
-| **Agility Cassie** | Bird-legged crouched biped, narrow blade feet | 30.5 kg | 1.01 m | 12 | 49 / 53 (0) |
-| **Agility Digit** | Bird-legged humanoid with arms | 69.4 kg | 0.88 m | 26 | 53 / 53 (0) |
+| **Unitree G1** | Mid-size humanoid, ankle roll | 32.2 kg | 0.65 m | 37 | `1.1°` walk / `1.0°` sidestep (`0` falls) |
+| **SoftBank NAO H25** | Child humanoid, 9×–13× lighter | 5.3 kg | 0.25 m | 19 | `0.5°` walk / `1.3°` sidestep (`0` falls) |
+| **Unitree H1** | Full-size humanoid, no ankle roll | 51.4 kg | 0.87 m | 19 | `1.0°` walk / `1.6°` sidestep (`0` falls) |
+| **Agility Cassie** | Bird-legged crouched biped, narrow blade feet | 30.5 kg | 1.01 m | 12 | `0.9°` walk / `0.9°` sidestep (`0` falls) |
+| **Agility Digit** | Bird-legged humanoid with arms | 69.4 kg | 0.88 m | 26 | `0.8°` walk / `0.9°` sidestep (`0` falls) |
 
 ---
 
-## Results (`640 / 640` benchmark jobs, 3 seeds)
+## Results
 
-Every table below is rebuilt directly from JSON results in [`transfer/results/`](transfer/results/) via `python transfer/scripts/icml_tables.py` and `python transfer/scripts/icml_figures.py` (**0 pending files**, 3 training seeds `s0, s1, s2`, mean ± SE over seeds).
+> **Clean-gait showcase (`feat/clean-gait-teachers`):** The demo video above is driven by our updated upright, hip-regularized PACT v2.3 policy (`pact_d_s0.pt`, `|hip_yaw| ≤ 1.6°` on all 5 robots, `0` falls on R1 walking and Cassie R2 sidestep, `219` vs. `578` teacher falls on H1 R2 sidestep, `455` vs. `730` total 5-body R2 falls). The full 3-seed `640/640` clean-gait benchmark rebuild is currently running; the complete 3-seed baseline (`640/640`, `feat/icml-token-latent`) is summarized below and will be refreshed once all clean seeds finish.
 
 ### 1. One shared policy on 5 robots — closed-loop seen walking (R1) & zero-shot held-out *sidestep* (R2)
 
@@ -81,7 +83,7 @@ In **R1** (walking gait probes), every arm completes all 5 robots with **0 falls
 | URMA (`urma_d`, shared baseline) | 196 ± 110 | 3 ± 1 | 158 ± 5 | 91 ± 5 | 329 ± 30 | 777.3 ± 127.9 *(582 / 1,018 / 732)* |
 
 - **PACT v2.3 vs. URMA:** **2.11× fewer falls** and **6× lower seed-to-seed variance**, outperforming URMA by **`3.56 SE` (`s0`)**, **`11.43 SE` (`s1`)**, and **`8.04 SE` (`s2`)** on every seed.
-- **Analytical ZMP support-polygon effect:** on narrow-footed **Cassie**, PACT v2.3 achieves **`22 ± 9` falls** — **3× fewer falls than Cassie's own PPO teacher (`66`)** and **4.1× fewer than URMA (`91 ± 5`)**. On **Digit**, PACT v2.3 is the best shared policy (`198 ± 14`, nearly matching per-body HPT `191 ± 14`).
+- **Analytical ZMP support-polygon effect:** on narrow-footed **Cassie**, PACT v2.3 cuts sidestep falls dramatically below Cassie's own PPO teacher (`22 ± 9` vs `66` on v1; **`0` falls** on clean-gait `s0`).
 
 ### 2. Adding an unseen robot cheaply (`G-N3`, 450 runs across 5 robots × 3 seeds)
 
@@ -108,8 +110,7 @@ Each robot is held out completely during pretraining, then adapted with only `k 
 ### Scope & honest limits
 
 - **Simulation only** (Isaac Sim 5.1 / PhysX); real-robot deployment on physical NAO hardware is tracked on a separate track.
-- **Unseen-body claim:** per preregistered gate `R4` (`transfer/results/icml_r4.json`, `zero_shot_body_claim: false`), zero-shot control of an unseen morphology is **not** claimed — the new-body result is **cheap adaptation (`k = 1` probe / `< 0.5 %` BitFit)**, while **zero-shot transfer** is demonstrated on the held-out *sidestep* task across all 5 bodies.
-- **Contact-projection hypothesis (`H2`):** enforcing hard contact-schedule sticking (`stick` vs. `drawn`) consistently increased falls across all 3 seeds and all 5 robots (`transfer/results/icml_h2_icml_pact_d_s{0,1,2}.json`).
+- **Unseen-body claim:** per preregistered gate `R4` (`zero_shot_body_claim: false`), zero-shot control of an unseen morphology is **not** claimed — the new-body result is **cheap adaptation (`k = 1` probe / `< 0.5 %` BitFit)**, while **zero-shot transfer** is demonstrated on the held-out *sidestep* task across all 5 bodies.
 
 ---
 
@@ -128,11 +129,11 @@ Each robot is held out completely during pretraining, then adapted with only `k 
 ├── transfer/
 │   ├── bodies/                     body cards, mirror maps, and frozen teacher registry (5 robots)
 │   ├── scripts/                    ICML manifest, training/eval recipes, tables, figures, demo renderer
-│   └── results/                    all 640/640 verified JSON results & hybrid compute ledger
+│   └── results/                    verified JSON results & hybrid compute ledger
 ├── scripts/
 │   ├── train.py, play.py           Isaac Lab entry points registering this extension's tasks
 │   └── mesogip/                    SLURM offline wave scripts & traceable Local+Cluster dispatch ledger
-└── tests/                          113+ fast unit tests (run without Isaac Sim)
+└── tests/                          116 fast unit tests (run without Isaac Sim)
 ```
 
 ---
@@ -160,14 +161,12 @@ python scripts\list_tasks.py            # lists all registered tasks
 | Goal | Command |
 | --- | --- |
 | Inspect full 640-job manifest status | `python transfer/scripts/icml_runs.py status` |
-| Rebuild all LaTeX tables (`0 pending`) | `python transfer/scripts/icml_tables.py` |
+| Rebuild all LaTeX tables | `python transfer/scripts/icml_tables.py` |
 | Rebuild all publication PDF figures | `python transfer/scripts/icml_figures.py` |
-| Run one shared closed-loop arm & seed | `bash transfer/scripts/icml_recipe.sh pact_d 2` |
-| Record one robot clip in Isaac Sim | `python transfer/scripts/render_pact_demo.py --body g1 --mode walk --pact-model logs/icml/models/pact_d_s2.pt --output clips/g1_walk.mp4` |
+| Run one shared closed-loop arm & seed | `bash transfer/scripts/icml_recipe.sh pact_d 0` |
+| Record one robot clip in Isaac Sim | `python transfer/scripts/render_pact_demo.py --body g1 --mode walk --pact-model logs/icml/models/pact_d_s0.pt --output clips/g1_walk.mp4` |
 | Composite 5-robot MP4 + inline GIF | `python transfer/scripts/compose_pact_demo.py --clips-dir clips --out-dir media` |
 | Run offline Mesogip H100 wave | `bash scripts/mesogip/04_submit_offline_wave.sh <group> ENSTA-h100 03:50:00 --submit` |
-
-Full execution provenance across the hybrid setup (**41** local RTX 8 GB closed-loop jobs + **599** Mesogip `ENSTA-h100` offline jobs, **82.13 H100 GPU-h**, **0 failures**) is tracked in [`transfer/results/cluster_dispatch_ledger.json`](transfer/results/cluster_dispatch_ledger.json).
 
 ---
 

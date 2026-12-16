@@ -658,6 +658,25 @@ class ReferenceCommand(UniformVelocityCommand):
 
     # -- state of the body -------------------------------------------------
 
+    def _apply_com_z_offset(self, z: torch.Tensor) -> torch.Tensor:
+        """Shift the vertical CoM baseline by ``cfg.com_z_offset`` (in leg lengths).
+
+        Bodies with a heavy torso above the hip (e.g. H1 at 1.083 L, NAO at 1.084 L,
+        Digit at 1.102 L) stand higher than the source G1's 0.943 L contract mean.
+        Subtracting ``dh`` from ``height`` (index 0) while adding ``dh`` to both
+        ``foot_position_z`` channels (indices 12, 15, measured relative to CoM) lets
+        taller-CoM bodies track the contract upright while preserving exact ground
+        contact (``z_foot = height + foot_z_rel_com = 0``) and exact swing clearance.
+        """
+        dh = float(self.cfg.com_z_offset)
+        if dh == 0.0:
+            return z
+        z = z.clone()
+        z[:, 0] = z[:, 0] - dh
+        z[:, 12] = z[:, 12] + dh
+        z[:, 15] = z[:, 15] + dh
+        return z
+
     def true_skill(self) -> torch.Tensor:
         """``(N, 27)`` the body's true ``z*``, normalised in the contract's units."""
         data = self.robot.data
@@ -670,7 +689,7 @@ class ReferenceCommand(UniformVelocityCommand):
             data.body_com_ang_vel_w,
             self.sensor.data.net_forces_w[:, self.sensor_ids],
         )
-        return self.generator.skill_norm(z)
+        return self.generator.skill_norm(self._apply_com_z_offset(z))
 
     def frame(self) -> tuple[torch.Tensor, torch.Tensor]:
         """The whole-body CoM ``(N, 2)`` in the world plane, metres, and the base yaw ``(N,)``."""
@@ -724,7 +743,7 @@ class ReferenceCommand(UniformVelocityCommand):
             base_velocity=self.cfg.base_velocity,
             corners=self.sole_corners,
         )
-        return self.generator.skill_norm(z)
+        return self.generator.skill_norm(self._apply_com_z_offset(z))
 
     # -- the plan ------------------------------------------------------------
 
@@ -1274,6 +1293,11 @@ class ReferenceCommandCfg(UniformVelocityCommandCfg):
 
     leg_length: float = MISSING
     """The body's unit of length, metres."""
+
+    com_z_offset: float = 0.0
+    """Vertical CoM-height offset (in ``leg_length`` units) subtracted from ``z*[0]`` and added
+    to ``z*[12], z*[15]`` (foot z relative to CoM) so taller-CoM bodies (H1, NAO, Digit) track
+    the contract upright without a forced deep squat while preserving exact ground contact."""
 
     sensor_name: str = "contact_forces"
     use_encoder: bool = False

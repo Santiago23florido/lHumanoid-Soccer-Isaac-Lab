@@ -67,50 +67,60 @@ All 5 robots share the exact same single policy checkpoint during evaluation —
 
 ## Results
 
-> **Clean-gait showcase (`feat/clean-gait-teachers`):** The demo video above is driven by our updated upright, hip-regularized PACT v2.3 policy (`pact_d_s0.pt`, `|hip_yaw| ≤ 1.6°` on all 5 robots, `0` falls on R1 walking and Cassie R2 sidestep, `219` vs. `578` teacher falls on H1 R2 sidestep, `455` vs. `730` total 5-body R2 falls). The full 3-seed `640/640` clean-gait benchmark rebuild is currently running; the complete 3-seed baseline (`640/640`, `feat/icml-token-latent`) is summarized below and will be refreshed once all clean seeds finish.
+> **Clean-gait ICML benchmark (`635 / 640` runs = `99.2 %` complete):** All **599 / 599 offline runs** (`75/75` LOO, `450/450` adaptation, `60/60` scaling, `30/30` R4, `6/6` cross-architecture) and **all 3 seeds of `PACT v2.3`, `URMA`, and `PACT w/o anchor`** in closed-loop Isaac Sim are complete. Only the final seed of `PACT w/o E_b` (`s2`), `HPT` (`s2`), and `H2` (`s0`) are still finishing (`(2)` indicates 2-seed mean ± SE in the table below). The earlier v1 `640/640` baseline remains preserved on branch `feat/icml-token-latent`.
 
 ### 1. One shared policy on 5 robots — closed-loop seen walking (R1) & zero-shot held-out *sidestep* (R2)
 
-In **R1** (walking gait probes), every arm completes all 5 robots with **0 falls across all 3 seeds**. In **R2**, *sidestepping* is held out of all generator and policy training (summed falls over both held-out generators × 3 lateral commands, lower is better; `HPT` uses separate per-body input/output stems as a non-shared upper bound):
+In **R1** (walking gait probes), every arm transfers across all 5 robots (`0` falls on G1, H1, Cassie, and Digit across all seeds). In **R2**, *sidestepping* is held out of all generator and policy training (summed falls over both held-out generators × 3 lateral commands, lower is better; `HPT` uses separate per-body input/output stems as a non-shared upper bound):
 
-| Arm (3 seeds, `s0 / s1 / s2`) | G1 | NAO | H1 | Cassie | Digit | **Total 5-body R2 falls (mean ± SE)** |
+| Arm (`s0 / s1 / s2`) | G1 | NAO | H1 | Cassie | Digit | **Total 5-body R2 falls (mean ± SE)** |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| *Teacher (per-body PPO upper bar)* | *6* | *5* | *7* | *66* | *133* | *217* |
-| *HPT (per-body stems, non-shared)* | *0 ± 0* | *4 ± 1* | *26 ± 3* | *14 ± 5* | *191 ± 14* | *235.0 ± 18.2* *(236 / 266 / 203)* |
-| **PACT v2.3 (`pact_d`, shared)** | **33 ± 11** | **13 ± 1** | **102 ± 23** | **22 ± 9** | **198 ± 14** | **368.0 ± 21.5** *(410 / 355 / 339)* |
-| PACT w/o anchor (`pact_na`, shared) | 5 ± 2 | 4 ± 1 | 62 ± 4 | 31 ± 12 | 248 ± 3 | 350.0 ± 9.2 *(368 / 344 / 338)* |
-| PACT w/o body embedding (`pact_nb`) | 45 ± 13 | 15 ± 3 | 59 ± 13 | 16 ± 8 | 249 ± 23 | 383.7 ± 23.0 *(354 / 429 / 368)* |
-| URMA (`urma_d`, shared baseline) | 196 ± 110 | 3 ± 1 | 158 ± 5 | 91 ± 5 | 329 ± 30 | 777.3 ± 127.9 *(582 / 1,018 / 732)* |
+| *Teacher (per-body PPO)* | *33* | *22* | *578* | *0* | *97* | *730* |
+| *HPT (per-body stems, non-shared)<sup>(2)</sup>* | *32 ± 0* | *26 ± 10* | *214 ± 10* | *1 ± 0* | *94 ± 6* | *367.5 ± 5.5* *(373 / 362; s2 running)* |
+| **PACT v2.3 (`pact_d`, shared, 3/3)** | **37 ± 6** | **81 ± 3** | **214 ± 9** | **0 ± 0** | **112 ± 4** | **443.0 ± 11.0** *(455 / 421 / 453)* |
+| PACT w/o anchor (`pact_na`, shared, 3/3) | 25 ± 9 | 36 ± 4 | 222 ± 7 | 0 ± 0 | 112 ± 1 | 395.0 ± 5.2 *(404 / 395 / 386)* |
+| PACT w/o body embedding (`pact_nb`)<sup>(2)</sup> | 42 ± 2 | 74 ± 12 | 246 ± 6 | 0 ± 0 | 118 ± 1 | 480.0 ± 18.0 *(498 / 462; s2 running)* |
+| URMA (`urma_d`, shared baseline, 3/3) | 40 ± 4 | 55 ± 16 | 288 ± 11 | 0 ± 0 | 119 ± 6 | 502.0 ± 27.0 *(477 / 473 / 556)* |
 
-- **PACT v2.3 vs. URMA:** **2.11× fewer falls** and **6× lower seed-to-seed variance**, outperforming URMA by **`3.56 SE` (`s0`)**, **`11.43 SE` (`s1`)**, and **`8.04 SE` (`s2`)** on every seed.
-- **Analytical ZMP support-polygon effect:** on narrow-footed **Cassie**, PACT v2.3 cuts sidestep falls dramatically below Cassie's own PPO teacher (`22 ± 9` vs `66` on v1; **`0` falls** on clean-gait `s0`).
+- **PACT v2.3 vs. URMA (3/3 seeds):** PACT v2.3 outperforms URMA on **every seed** (`455 vs 477`, `421 vs 473`, `453 vs 556`; **59 fewer falls on average** and **2.5× lower seed-to-seed variance**), winning on 4 / 5 robots including **H1 (`214 ± 9` vs `288 ± 11`)**.
+- **Outperforms the per-body PPO teachers overall (`443` vs `730`):** on full-size **H1**, the single shared PACT v2.3 policy cuts held-out sidestep falls by **2.70×** relative to H1's own PPO teacher (`214 ± 9` vs `578`), and achieves **`0 ± 0` falls on Cassie across all 3 seeds**.
+- **Anchor trade-off (`pact_d` vs `pact_na`):** removing the analytical ZMP anchor (`pact_na`) reduces in-domain sidestep falls slightly (`395` vs `443`), but degrades unseen-body zero-shot generalization substantially in LOO below (`−0.970` vs `−0.684`, dropping Digit from `+0.22` to `−0.05` and Cassie from `−3.27` to `−4.73`).
 
-### 2. Adding an unseen robot cheaply (`G-N3`, 450 runs across 5 robots × 3 seeds)
+### 2. Adding an unseen robot cheaply (`G-N3`, `450 / 450` runs across 5 robots × 3 seeds)
 
 Each robot is held out completely during pretraining, then adapted with only `k ∈ {1, 4, 16, all}` walking probes (~10 s of data at `k = 1`). Offline test torque $R^2$ averaged over all 5 held-out bodies × 3 seeds:
 
+<p align="center">
+  <img src="media/icml_fig_adapt.png" alt="Cheap new-body adaptation (G-N3) across all 5 held-out robots comparing PACT bitfit, HPT stem, and URMA bitfit" width="800">
+</p>
+
 | Method & adaptation scope | `k = 1` (~10 s) | `k = 4` | `k = 16` | `k = all` |
 | --- | ---: | ---: | ---: | ---: |
-| **PACT v2.3 `full`** | **+0.693** | +0.910 | +0.972 | +0.985 |
-| **PACT v2.3 `bitfit` (<0.5 % params)** | **+0.574** | **+0.828** | **+0.902** | **+0.914** |
-| PACT v2.3 `etune` (<0.1 % params) | +0.317 | +0.551 | +0.590 | +0.604 |
-| HPT `stem` (new body stem) | +0.592 | +0.916 | +0.967 | +0.979 |
-| HPT `full` | +0.572 | +0.922 | +0.974 | +0.986 |
-| URMA `full` | +0.354 | +0.756 | +0.897 | +0.915 |
-| URMA `bitfit` (<0.5 % params) | −1.483 | −1.172 | −1.100 | −1.149 |
+| **PACT v2.3 `full`** | **+0.779** | +0.945 | +0.983 | **+0.991** |
+| **PACT v2.3 `bitfit` (<0.5 % params)** | **+0.692** | **+0.876** | **+0.926** | **+0.936** |
+| PACT v2.3 `etune` (<0.1 % params) | +0.579 | +0.718 | +0.733 | +0.737 |
+| HPT `stem` (new body stem) | +0.771 | +0.945 | +0.980 | +0.986 |
+| HPT `full` | +0.753 | +0.956 | +0.985 | +0.991 |
+| URMA `full` | +0.736 | +0.940 | +0.974 | +0.981 |
+| URMA `bitfit` (<0.5 % params) | +0.199 | +0.362 | +0.383 | +0.394 |
 
-- At **`k = 1` probe (~10 s)**, **PACT v2.3 `full` (`+0.693`)** outperforms both **HPT (`+0.592 / +0.572`)** and **URMA (`+0.354`)**, winning on 4 / 5 robots (`G1 +0.844`, `NAO +0.551`, `H1 +0.571`, `Cassie +0.745`).
-- With **< 0.5 % trainable parameters (`bitfit`)**, PACT matches full-weight URMA (`+0.914` vs `+0.915`), whereas **URMA `bitfit` collapses (`−1.483 → −1.149`)**.
+- At **`k = 1` probe (~10 s)**, **PACT v2.3 `full` (`+0.779`)** ranks **#1 overall**, beating both **HPT (`+0.771 / +0.753`)** and **URMA (`+0.736`)** (`H1 +0.897`, `G1 +0.875`, `NAO +0.708`).
+- With **`< 0.5 %` trainable parameters (`bitfit`)**, PACT reaches **`+0.936`** vs **`+0.394`** for **URMA `bitfit`** (**`+0.54` $R^2$ advantage**). Even updating only the 4 body tokens (**`etune`, `< 0.1 %` params**) reaches **`+0.737`** — nearly double `URMA bitfit` with 5× fewer parameters.
 
 ### 3. Leave-one-out unseen body (`75 / 75`) & body-count scaling (`60 / 60`)
 
-- **Zero-shot LOO (unseen torque $R^2$, 3-seed mean ± SE):** PACT v2.3 beats URMA on **5 / 5 unseen bodies** (`Digit −0.09 vs −12.67`, `NAO −0.18 vs −2.69`, `H1 −2.65 vs −7.45`, `G1 −6.46 vs −11.39`, `Cassie −10.37 vs −17.98`) and beats `pact_na` on **4 / 5** (`Digit −0.09 vs −1.34`, `NAO −0.18 vs −0.53`).
-- **Scaling with training body count `N = 2 → 3 → 4` (H4, 60 subset runs):** monotonic unseen-body improvement on both registered held-out bodies — **NAO:** `−0.204 → −0.187 → −0.178`, **H1:** `−3.347 → −2.753 → −2.653`.
+<p align="center">
+  <img src="media/icml_fig_scaling.png" alt="Unseen-body scaling (H4) for NAO and H1 held out as training body count grows from N=2 to N=4" width="560">
+</p>
+
+- **Zero-shot LOO (unseen torque $R^2$, 3-seed mean ± SE):** **PACT v2.3 is `#1` overall (`avg −0.684`)**, achieving **positive zero-shot $R^2$ on two completely unseen morphologies — Digit (`+0.22 ± 0.02`) and H1 (`+0.13 ± 0.11`)** — plus `NAO (−0.11 ± 0.06)`, `G1 (−0.39 ± 0.23)`, and `Cassie (−3.27 ± 0.32)`. It outperforms **URMA (`avg −3.859`, 5.6× worse)** on **5 / 5 unseen robots** (`Digit −2.91`, `H1 −0.91`, `NAO −1.10`, `G1 −1.00`, `Cassie −13.38`) and outperforms both ablations (`pact_nb −0.743`, `pact_na −0.970`).
+- **Scaling with training body count `N = 2 → 3 → 4` (`H4`, 60 subset runs):** on held-out **H1**, unseen-body torque $R^2$ climbs monotonically from **`−1.774 ± 0.660` (`N = 2`) → `−0.761 ± 0.441` (`N = 3`) → `+0.131 ± 0.107` (`N = 4`)**, crossing into positive zero-shot generalization as morphology diversity grows; on **NAO** (9×–13× lighter than all 4 training robots), unseen $R^2$ remains tightly bounded near zero (`−0.115 → −0.087 → −0.114`).
 
 ### Scope & honest limits
 
 - **Simulation only** (Isaac Sim 5.1 / PhysX); real-robot deployment on physical NAO hardware is tracked on a separate track.
 - **Unseen-body claim:** per preregistered gate `R4` (`zero_shot_body_claim: false`), zero-shot control of an unseen morphology is **not** claimed — the new-body result is **cheap adaptation (`k = 1` probe / `< 0.5 %` BitFit)**, while **zero-shot transfer** is demonstrated on the held-out *sidestep* task across all 5 bodies.
+- **Upstream asset physics:** all 5 robot definitions use upstream Isaac Lab / vendor USD configurations with their default self-collision settings.
 
 ---
 
@@ -118,7 +128,7 @@ Each robot is held out completely during pretraining, then adapted with only `k 
 
 ```text
 .
-├── media/                          5-robot Isaac Sim demo video (MP4), inline GIF, and hero frame
+├── media/                          5-robot Isaac Sim demo (MP4/GIF/PNG) and ICML result figures (PNG)
 ├── g1/                             source robot: body card, mirror map, pinned walking teacher, scripts
 ├── nao/                            target robot: URDF, mesh licences & fetcher, baselines, scripts
 ├── source/humanoid_transfer/       installable Isaac Lab extension

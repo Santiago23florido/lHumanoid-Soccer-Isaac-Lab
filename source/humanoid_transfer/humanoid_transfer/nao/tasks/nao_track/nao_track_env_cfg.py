@@ -90,6 +90,12 @@ PROCEDURAL_DUTY = (
 the family's, "0.55,0.95" restricts it to walks."""
 CONTACT_REWARD = float(os.environ.get("HUMANOID_CONTACT_REWARD", "0"))
 """Weight of the plan's contact schedule in the reward (``tracking/contact_reward.py``); 0: off."""
+HIP_YAW_WEIGHT = float(os.environ.get("HUMANOID_HIP_YAW_WEIGHT", "0.50"))
+"""L1 deviation penalty on hip yaw-pitch joints (null-space of foot position in z*)."""
+HIP_ROLL_WEIGHT = float(os.environ.get("HUMANOID_HIP_ROLL_WEIGHT", "0.15"))
+"""L1 deviation penalty on hip roll joints."""
+UPRIGHT_HEIGHT = os.environ.get("HUMANOID_UPRIGHT_HEIGHT", "1") == "1"
+"""Walk around NAO's natural standing crouch instead of the extreme 89.4 deg contract crouch."""
 CURRICULUM_MODE = os.environ.get("HUMANOID_CURRICULUM", "0")
 """Draw the procedural plans by the tracker's contact error (``latent/curriculum.py``): "1" by
 its disagreement, "bias" by its signed contact error, "gait" by its largest relative duty
@@ -252,6 +258,24 @@ class NaoTrackRewards(RewardsCfg):
         weight=1.0,
         params={"command_name": COMMAND, "kernels": OCTAVES, "weights": OCTAVE_WEIGHTS},
     )
+    joint_deviation_hip_yaw = (
+        RewTerm(
+            func=mdp.joint_deviation_l1,
+            weight=-HIP_YAW_WEIGHT,
+            params={"asset_cfg": SceneEntityCfg("robot", joint_names=["LHipYawPitch", "RHipYawPitch"])},
+        )
+        if HIP_YAW_WEIGHT > 0.0
+        else None
+    )
+    joint_deviation_hip_roll = (
+        RewTerm(
+            func=mdp.joint_deviation_l1,
+            weight=-HIP_ROLL_WEIGHT,
+            params={"asset_cfg": SceneEntityCfg("robot", joint_names=["LHipRoll", "RHipRoll"])},
+        )
+        if HIP_ROLL_WEIGHT > 0.0
+        else None
+    )
     contact_schedule = (
         RewTerm(func=contact_schedule, weight=CONTACT_REWARD, params={"command_name": COMMAND})
         if CONTACT_REWARD
@@ -277,7 +301,16 @@ class NaoTrackEnvCfg(LocomotionVelocityRoughEnvCfg):
                 **self.scene.robot.actuators,
                 "legs": legs.replace(stiffness=stiffness, damping=damping),
             }
-        posture = contract_posture(POSTURE_CONTRACT)
+        if UPRIGHT_HEIGHT:
+            import torch
+
+            posture = dict(NAO_STAND_JOINT_POS)
+            saved = torch.load(POSTURE_CONTRACT, map_location="cpu", weights_only=False)
+            target = float(saved["generator"]["skill_norm.mean"][0])
+            nao_com_z_offset = max(0.0, nk.com_height_above_soles(posture) / NAO.leg_length - target)
+        else:
+            posture = contract_posture(POSTURE_CONTRACT)
+            nao_com_z_offset = 0.0
         self.scene.robot.init_state.joint_pos = {**NAO_STAND_JOINT_POS, **posture}
         self.scene.robot.init_state.pos = (0.0, 0.0, nk.sole_height_below_base(posture) + 0.005)
         self.scene.terrain.terrain_type = "plane"
@@ -321,6 +354,7 @@ class NaoTrackEnvCfg(LocomotionVelocityRoughEnvCfg):
             sole_points=sole_points(),
             sole_corners=sole_corners(),
             leg_length=NAO.leg_length,
+            com_z_offset=nao_com_z_offset,
             flow_solver="midpoint",
             flow_steps=8,
             half_precision=True,

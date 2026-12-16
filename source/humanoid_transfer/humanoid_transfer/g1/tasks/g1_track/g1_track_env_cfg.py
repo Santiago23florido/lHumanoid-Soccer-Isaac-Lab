@@ -32,6 +32,7 @@ from pathlib import Path
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.utils import configclass
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
@@ -84,6 +85,10 @@ PROCEDURAL_DUTY = (
 the family's, "0.55,0.95" restricts it to walks."""
 CONTACT_REWARD = float(os.environ.get("HUMANOID_CONTACT_REWARD", "0"))
 """Weight of the plan's contact schedule in the reward (``tracking/contact_reward.py``); 0: off."""
+HIP_YAW_WEIGHT = float(os.environ.get("HUMANOID_HIP_YAW_WEIGHT", "0.50"))
+"""L1 deviation penalty on hip yaw joints (null-space of foot position in z*)."""
+HIP_ROLL_WEIGHT = float(os.environ.get("HUMANOID_HIP_ROLL_WEIGHT", "0.15"))
+"""L1 deviation penalty on hip roll joints to prevent crab-stance splay."""
 CURRICULUM_MODE = os.environ.get("HUMANOID_CURRICULUM", "0")
 """Draw the procedural plans by the tracker's contact error (``latent/curriculum.py``): "1" by
 its disagreement, "bias" by its signed contact error, "gait" by its largest relative duty
@@ -185,6 +190,24 @@ class TrackPlayObservationsCfg(TrackObservationsCfg):
 class G1TrackRewards(G1Rewards):
     # One likelihood, its error's scale marginalised over octaves (1 to 128 tolerances);
     # it replaced three kernels two decades apart, between which it was flat.
+    joint_deviation_hip_yaw = (
+        RewTerm(
+            func=mdp.joint_deviation_l1,
+            weight=-HIP_YAW_WEIGHT,
+            params={"asset_cfg": SceneEntityCfg("robot", joint_names=[".*_hip_yaw_joint"])},
+        )
+        if HIP_YAW_WEIGHT > 0.0
+        else None
+    )
+    joint_deviation_hip_roll = (
+        RewTerm(
+            func=mdp.joint_deviation_l1,
+            weight=-HIP_ROLL_WEIGHT,
+            params={"asset_cfg": SceneEntityCfg("robot", joint_names=[".*_hip_roll_joint"])},
+        )
+        if HIP_ROLL_WEIGHT > 0.0
+        else None
+    )
     contract = RewTerm(
         func=contract_likelihood,
         weight=1.0,

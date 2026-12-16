@@ -119,10 +119,8 @@ simulation_app = app_launcher.app
 
 import gymnasium as gym
 import imageio.v2 as imageio
-import isaaclab.sim as sim_utils
 import numpy as np
 import torch
-from isaaclab.sensors import CameraCfg
 from PIL import Image
 
 import humanoid_transfer.tasks  # noqa: F401

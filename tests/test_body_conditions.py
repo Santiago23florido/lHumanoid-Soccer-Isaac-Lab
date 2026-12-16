@@ -37,14 +37,15 @@ def test_froude_scales_match_the_ladders_former_constants():
 
 def test_the_latest_teacher_run_and_checkpoint_are_chosen(tmp_path):
     runs = tmp_path / "rsl_rl"
+    tag = bc.registry(bc.TEACHERS)["h1"]["teacher"]
     for stamp in ("2026-01-01_00-00-00", "2026-02-01_00-00-00"):
-        run = runs / "h1_track" / f"{stamp}_contactprec_h1"
+        run = runs / "h1_track" / f"{stamp}_{tag}_h1"
         run.mkdir(parents=True)
         for step in (99, 1000, 250):
             (run / f"model_{step}.pt").write_bytes(b"")
     (runs / "h1_track" / "2026-03-01_00-00-00_contactsched_h1").mkdir()
     r = bc.resolve("h1", runs=runs)
-    assert r["run"].name == "2026-02-01_00-00-00_contactprec_h1"
+    assert r["run"].name == f"2026-02-01_00-00-00_{tag}_h1"
     assert r["checkpoint"] == "model_1000"
     assert r["policy"].name == "model_1000_sym_pact.pt"
     assert r["plain_policy"].name == "model_1000.pt"
@@ -52,7 +53,8 @@ def test_the_latest_teacher_run_and_checkpoint_are_chosen(tmp_path):
 
 def test_shell_assignments_evaluate_in_bash(tmp_path):
     runs = tmp_path / "rsl_rl"
-    run = runs / "nao_track" / "2026-01-01_00-00-00_contactprec_nao"
+    tag = bc.registry(bc.TEACHERS)["nao"]["teacher"]
+    run = runs / "nao_track" / f"2026-01-01_00-00-00_{tag}_nao"
     (run / "exported").mkdir(parents=True)
     (run / "model_7.pt").write_bytes(b"")
     (run / "exported" / "model_7_sym_pact.pt").write_bytes(b"")

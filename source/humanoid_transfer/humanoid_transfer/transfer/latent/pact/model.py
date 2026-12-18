@@ -119,6 +119,10 @@ class PactDims:
     ``""`` keeps legacy v2.2 coupled torque residual; ``"radian"`` detaches the ZMP torque prior,
     inverts it analytically to ``q_anc``, and learns an unconstrained radian residual ``delta_q``;
     ``"mgl"`` detaches the ZMP prior and learns a Buckingham-Pi ``m g L`` residual ``delta_mgl``."""
+    free_plan_dim: int = 0
+    """PACT v3 hybrid skill latent width ``D_free`` (e.g. 16): projects ``StateEncoder``
+    ``free_tokens`` to a bounded morphology-invariant ``z_free`` in ``[-1, 1]`` and conditions
+    ``JointDecoder`` on future ``z_free`` plan tokens alongside ``z_phys``. 0: disabled (v2.x)."""
 
 
 @dataclass
@@ -334,6 +338,13 @@ class StateEncoder(nn.Module):
         )
         self.centroid_head = nn.Linear(w, CENTROID_SIZE)
         self.contact_head = nn.Linear(w, CONTACT_SIZE)
+        if dims.free_plan_dim > 0:
+            free_in = dims.free_tokens * w
+            self.free_head = nn.Sequential(
+                nn.LayerNorm(free_in),
+                nn.Linear(free_in, dims.free_plan_dim),
+                nn.Tanh(),
+            )
 
     def forward(
         self,
@@ -385,12 +396,16 @@ class StateEncoder(nn.Module):
         for layer in self.latent:
             latent = layer(latent)
         contacts = self.dims.contacts
-        return {
+        res = {
             "latent": latent,
             "joints": joints,
             "centroid": self.centroid_head(latent[:, 0]),
             "contacts": self.contact_head(latent[:, 1 : 1 + contacts]),
         }
+        if self.dims.free_plan_dim > 0:
+            free_tok = latent[:, 1 + contacts :]
+            res["z_free"] = self.free_head(free_tok.reshape(batch, -1))
+        return res
 
 
 class JointDecoder(nn.Module):
@@ -404,6 +419,8 @@ class JointDecoder(nn.Module):
         self.plan_centroid = nn.Linear(values * CENTROID_SIZE, w)
         self.plan_contact = nn.Linear(values * CONTACT_SIZE, w)
         self.plan_contact_side = nn.Linear(w, w)
+        if dims.free_plan_dim > 0:
+            self.plan_free = nn.Linear(values * dims.free_plan_dim, w)
         if dims.timed_plan:
             self.plan_time = nn.Sequential(nn.Linear(1, w), nn.GELU(), nn.Linear(w, w))
             self.plan_path = nn.Linear(3, w)
@@ -426,11 +443,14 @@ class JointDecoder(nn.Module):
         contacts: torch.Tensor,
         time: torch.Tensor | None = None,
         path: torch.Tensor | None = None,
+        free: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """``centroid (B, H, 13)``, ``contacts (B, H, K, 7)`` -> ``(B, H * (1 + K), W)``.
+        """``centroid (B, H, 13)``, ``contacts (B, H, K, 7)`` -> ``(B, H * (1 + K [+ 1]), W)``.
 
         With ``dims.timed_plan`` the entities carry 26 and 14 numbers (value, then its
         difference to the estimate), ``time (B, H)`` and ``path (B, H, 3)`` are required.
+        With ``dims.free_plan_dim > 0`` an additional learned-skill token per step carries
+        ``free (B, H, [2*]D_free)`` (zeros if omitted).
         """
         batch, steps = centroid.shape[:2]
         if self.dims.timed_plan:
@@ -442,6 +462,14 @@ class JointDecoder(nn.Module):
         side = self.plan_contact_side(_gather(joints, bodies.contact_joint))
         c = self.plan_centroid(centroid) + step
         k = self.plan_contact(contacts) + step[:, :, None] + side[:, None]
+        if self.dims.free_plan_dim > 0:
+            values = 2 if self.dims.timed_plan else 1
+            if free is None:
+                free = centroid.new_zeros(batch, steps, values * self.dims.free_plan_dim)
+            f_tok = self.plan_free(free) + step
+            return torch.cat([c[:, :, None], k, f_tok[:, :, None]], dim=2).reshape(
+                batch, -1, c.shape[-1]
+            )
         return torch.cat([c[:, :, None], k], dim=2).reshape(batch, -1, c.shape[-1])
 
     def forward(
@@ -456,6 +484,7 @@ class JointDecoder(nn.Module):
         plan_path: torch.Tensor | None = None,
         plan_mask: torch.Tensor | None = None,
         bot_mix: bool = False,
+        plan_free: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``-> (B, J)`` joint position targets (padded joints are zero).
 
@@ -463,11 +492,13 @@ class JointDecoder(nn.Module):
         ``bot_mix``: restrict layer-0 joint self-attention to 2-hop kinematic neighbours
         (``distance <= 2``) while keeping deeper layers global.
         """
-        plan = self.plan_tokens(joints, bodies, plan_centroid, plan_contacts, plan_time, plan_path)
+        plan = self.plan_tokens(
+            joints, bodies, plan_centroid, plan_contacts, plan_time, plan_path, free=plan_free
+        )
         memory = torch.cat([latent, plan, embodiment], dim=1)
         memory_mask = None
         if plan_mask is not None:
-            per_step = 1 + plan_contacts.shape[2]
+            per_step = 1 + plan_contacts.shape[2] + (1 if self.dims.free_plan_dim > 0 else 0)
             memory_mask = torch.cat(
                 [
                     plan_mask.new_ones(latent.shape[:2]),

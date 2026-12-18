@@ -146,10 +146,12 @@ for round in $(seq "$first" "$last"); do
   done
   if [ "$round" -lt "$last" ] || [ "$train_last" = 1 ]; then
     next="$models/d1_${tag}_r${round}.pt"
+    # shellcheck disable=SC2206
+    extra_train=(${PACT_DAGGER_EXTRA_ARGS:-})
     "$python" -u transfer/scripts/pact_gate_d.py --bodies "$(echo $bodies | tr ' ' ',')" \
       --captures "$captures" --min-duty "$min_duty" --mirror --seed "$seed" \
       --dagger "$aggregate" --init "$model" --steps "$train_steps" \
-      --arms "hold,$arm" --save "$next" \
+      --arms "hold,$arm" --save "$next" "${extra_train[@]}" \
       --output "$results/icml_gate_d1_${tag}_train_r${round}.json" \
       > "$log_dir/dagger_${tag}_train_r${round}.log" 2>&1 \
       && { model="$next"; note "trained $next ($arm): $(grep -a -e 'pact_d R' -e '^saved' "$log_dir/dagger_${tag}_train_r${round}.log" | tail -1 | cut -c1-200)"; } \

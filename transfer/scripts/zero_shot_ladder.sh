@@ -89,6 +89,8 @@ pact=()
 if [ -n "${ZS_PACT_MODEL:-}" ]; then
   pact=(--pact-model "$ZS_PACT_MODEL" --pact-body "$body")
   [ "${ZS_SYMMETRIZE:-0}" = 1 ] && pact+=(--pact-symmetrize)
+  [ -n "${ZS_PACT_V3_GENERATOR:-}" ] && pact+=(--pact-v3-generator "$ZS_PACT_V3_GENERATOR")
+  [ "${ZS_PACT_V3_ZERO_FREE:-0}" = 1 ] && pact+=(--pact-v3-zero-free)
 fi
 mkdir -p "$rollouts"
 

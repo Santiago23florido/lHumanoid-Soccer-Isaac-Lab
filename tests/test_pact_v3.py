@@ -1,0 +1,339 @@
+"""Unit tests for PACT v3: aligned hybrid latent Z = [z_phys, z_free], Z_2 equivariance,
+43D Flow Matching generator, and closed-loop V3PlanRunner + PactDriver integration.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from humanoid_transfer.transfer.latent.contract import (
+    ContractClock,
+    ContractDims,
+    ContractGenerator,
+    contract_loss,
+)
+from humanoid_transfer.transfer.latent.pact.align import (
+    BodyAdversary,
+    DualAscent,
+    adversary_loss,
+    canonicalize_z_free,
+    free_mirror_sign,
+    paired_alignment_loss,
+    phase_group_ids,
+    update_dual_adversary,
+    vicreg_loss,
+)
+from humanoid_transfer.transfer.latent.pact.anchors import DriveLoads, KinematicAnchors
+from humanoid_transfer.transfer.latent.pact.descriptors import contact_joints, describe
+from humanoid_transfer.transfer.latent.pact.driver import PactDriver
+from humanoid_transfer.transfer.latent.pact.mirror import SampleMirror
+from humanoid_transfer.transfer.latent.pact.model import PactDims, stack_bodies
+from humanoid_transfer.transfer.latent.pact.policy import SKILL, PactPolicy
+from humanoid_transfer.transfer.latent.pact.v3_flow import (
+    V3PlanRunner,
+    load_v3_flow,
+    save_v3_flow,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def _load_body(body: str):
+    reg = json.loads((REPO / "transfer/bodies/bodies.json").read_text("utf-8"))
+    entry = reg[body]
+    card = json.loads((REPO / entry["card"]).read_text("utf-8"))
+    unit = entry.get("leg_length_unit")
+    desc = describe(card, leg_length=unit)
+    contacts = contact_joints(card)
+    anchors = KinematicAnchors(card, unit)
+    drive = DriveLoads(card, anchors)
+    q0 = np.asarray(card["joints"]["default_pos"], dtype=np.float32)
+    mirror = SampleMirror.for_body(REPO, body, desc.joint_names, q0)
+    return card, desc, contacts, anchors, drive, q0, mirror
+
+
+def test_paired_alignment_loss_zero_when_bodies_match():
+    torch.manual_seed(0)
+    # 3 bodies, 4 (probe, phase) groups, identical z_free per group across bodies
+    group_proto = torch.randn(4, 16)
+    body_ids = torch.tensor([0, 1, 2] * 4)
+    group_ids = torch.tensor([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3])
+    z_free = group_proto[group_ids].clone().requires_grad_(True)
+    loss, stats = paired_alignment_loss(z_free, body_ids, group_ids, num_bodies=3)
+    assert loss.item() < 1e-5
+    assert stats["align_frac"] == pytest.approx(1.0)
+    assert stats["cross_cos"] > 0.999
+
+
+def test_paired_alignment_loss_pulls_divergent_bodies_together():
+    torch.manual_seed(1)
+    z0 = torch.ones(6, 16)
+    z1 = -torch.ones(6, 16)
+    z = torch.cat([z0, z1], dim=0).requires_grad_(True)
+    body_ids = torch.tensor([0] * 6 + [1] * 6)
+    group_ids = torch.tensor([0, 0, 1, 1, 2, 2] * 2)
+    loss, stats = paired_alignment_loss(z, body_ids, group_ids, num_bodies=2)
+    assert loss.item() > 1.0
+    assert stats["cross_cos"] < -0.99
+    loss.backward()
+    # Body 0 should get positive gradient (so gradient descent moves it toward -1)
+    assert z.grad[:6].mean().item() > 0.0
+    assert z.grad[6:].mean().item() < 0.0
+
+
+def test_z2_canonicalization_and_phase_groups():
+    sign = free_mirror_sign(16)
+    assert sign[:8].eq(1.0).all()
+    assert sign[8:].eq(-1.0).all()
+
+    z = torch.randn(10, 16)
+    flipped = torch.tensor([False, True] * 5)
+    z_mir = torch.where(flipped[:, None], z * sign, z)
+    z_rec = canonicalize_z_free(z_mir, flipped)
+    assert torch.allclose(z_rec, z)
+
+    probes = torch.tensor([0, 0, -1, 3])
+    phase = torch.tensor([0.05, 0.05, 0.5, 0.99])
+    g = phase_group_ids(probes, phase, flipped=None)
+    assert g[0] == g[1] >= 0
+    assert g[2] == -1
+    assert g[3] >= 0
+
+
+def test_vicreg_prevents_collapse_and_adversary_reverses_gradient():
+    torch.manual_seed(2)
+    z_collapsed = torch.zeros(32, 16, requires_grad=True)
+    l_col = vicreg_loss(z_collapsed, std_target=0.45)
+    assert l_col.item() > 0.4
+
+    z_spread = torch.randn(256, 16) * 0.6
+    l_ok = vicreg_loss(z_spread, std_target=0.45)
+    assert l_ok.item() < 0.05
+
+    adv = BodyAdversary(16, num_bodies=5, hidden=32)
+    z = torch.randn(20, 16, requires_grad=True)
+    y = torch.arange(20) % 5
+    loss_pos, acc = adversary_loss(adv, z, y, dual_scale=0.0)
+    assert 0.0 <= acc <= 1.0
+    loss_pos.backward()
+    assert torch.allclose(z.grad, torch.zeros_like(z.grad))
+
+    z2 = z.detach().clone().requires_grad_(True)
+    loss_rev, _ = adversary_loss(adv, z2, y, dual_scale=1.0)
+    loss_rev.backward()
+    # Verify exact sign reversal against standard cross_entropy
+    z3 = z.detach().clone().requires_grad_(True)
+    loss_std = torch.nn.functional.cross_entropy(adv(z3), y)
+    loss_std.backward()
+    assert torch.allclose(z2.grad, -z3.grad, atol=1e-5)
+
+    dual = DualAscent(rate=0.1, value=0.0)
+    lam1 = update_dual_adversary(dual, accuracy=0.9, num_bodies=5, batch_size=256)
+    assert lam1 > 0.0
+    lam2 = update_dual_adversary(dual, accuracy=0.18, num_bodies=5, batch_size=256)
+    assert lam2 < lam1
+
+
+def test_pact_policy_v3_forward_radian_and_backward_compat():
+    torch.manual_seed(3)
+    card_g1, desc_g1, c_g1, _, drive_g1, q0_g1, _ = _load_body("g1")
+    card_nao, desc_nao, c_nao, _, drive_nao, q0_nao, _ = _load_body("nao")
+    table = stack_bodies([desc_g1, desc_nao], [c_g1, c_nao])
+    max_j = table.mask.shape[1]
+
+    # v3 policy with free_plan_dim=16 and decoupled_anchor="radian"
+    dims_v3 = PactDims(
+        observation=3,
+        history=4,
+        width=64,
+        heads=4,
+        op_width=64,
+        anchor_inputs=True,
+        timed_plan=True,
+        impedance_anchor=True,
+        state_anchor=True,
+        decoupled_anchor="radian",
+        free_plan_dim=16,
+    )
+    pol = PactPolicy(dims_v3)
+    which = torch.tensor([0, 1, 0, 1])
+    b_batch = table.take(which)
+    B, H, V = 4, 4, 6
+    jo = torch.randn(B, max_j, H, 3) * b_batch.mask[:, :, None, None]
+    imu = torch.randn(B, H, 6)
+    anc = torch.randn(B, SKILL)
+    plan = torch.randn(B, V, SKILL)
+    plan_rel = torch.randn(B, V, SKILL)
+    plan_t = torch.linspace(0.08, 0.48, V)[None].expand(B, -1)
+    plan_path = torch.randn(B, V, 3)
+    plan_mask = torch.ones(B, V, dtype=torch.bool)
+    plan_free = torch.tanh(torch.randn(B, V, 16)).requires_grad_(True)
+
+    phys = {
+        "tau_g": torch.randn(B, max_j),
+        "j_eff": torch.randn(B, max_j, 12) * 0.1,
+        "j_pinv": torch.randn(B, max_j, 12) * 0.1,
+        "w_t": torch.randn(B, 12) * 0.1,
+        "k_eff": torch.ones(B, max_j),
+        "tau_eff_dimless": torch.ones(B, max_j),
+        "alpha_dt": torch.full((B,), 0.5),
+        "drive_gain": torch.ones(B, max_j),
+        "drive_offset": torch.zeros(B, max_j),
+    }
+
+    learned, targets, aux = pol(
+        b_batch,
+        jo,
+        imu,
+        anc,
+        plan,
+        plan_rel,
+        plan_t,
+        plan_path,
+        plan_mask,
+        phys=phys,
+        plan_free=plan_free,
+        return_aux=True,
+    )
+    assert learned.shape == (B, 6)
+    assert targets.shape == (B, max_j)
+    assert aux["z_free"].shape == (B, 16)
+    assert aux["z_free"].abs().max().item() <= 1.0 + 1e-6
+    assert "delta_q" in aux
+
+    # Verify encode_z_free matches forward's aux["z_free"] in eval mode
+    pol.eval()
+    zf_enc = pol.encode_z_free(b_batch, jo, imu, anc)
+    _, _, aux_ev = pol(
+        b_batch, jo, imu, anc, plan, plan_rel, plan_t, plan_path, plan_mask,
+        phys=phys, plan_free=plan_free, return_aux=True,
+    )
+    assert torch.allclose(zf_enc, aux_ev["z_free"], atol=1e-5)
+
+    # Verify plan_free actively flows gradient into targets
+    pol.train()
+    _, t_grad, _ = pol(
+        b_batch, jo, imu, anc, plan, plan_rel, plan_t, plan_path, plan_mask,
+        phys=phys, plan_free=plan_free, return_aux=True,
+    )
+    t_grad.square().sum().backward()
+    assert plan_free.grad is not None and plan_free.grad.abs().sum().item() > 0.0
+
+    # Verify backward compatibility when free_plan_dim == 0
+    dims_v2 = PactDims(observation=3, history=4, width=64, heads=4, timed_plan=True, free_plan_dim=0)
+    pol_v2 = PactPolicy(dims_v2)
+    l2, t2 = pol_v2(b_batch, jo, imu, anc, plan, plan_rel, plan_t, plan_path, plan_mask)
+    assert l2.shape == (B, 6) and t2.shape == (B, max_j)
+
+
+def test_43d_flow_matching_and_pact_driver_integration(tmp_path: Path):
+    torch.manual_seed(4)
+    free_dim = 16
+    skill_dim = SKILL + free_dim  # 43D
+    clock = ContractClock(step=0.0774, history=16, horizon=10, commit=4, view=6)
+    cdims = ContractDims(
+        skill=skill_dim,
+        kind="flow",
+        flow_steps=4,
+        flow_hidden=64,
+        memory=16,
+        channels=32,
+        warp_loads=True,
+    )
+    gen = ContractGenerator(cdims, clock)
+    # Fit normalizers on synthetic 43D data with non-negative foot loads at [22:24]
+    z_syn = torch.randn(64, skill_dim)
+    z_syn[:, 22:24] = z_syn[:, 22:24].abs()
+    gen.skill_norm.fit(z_syn)
+    gen.command_norm.fit(torch.randn(64, 3))
+    gen.fit_warp(z_syn)
+    gen.residual_norm.fit(torch.randn(64, clock.horizon * skill_dim))
+
+    # Check warp/unwarp roundtrip preserves z_free dims exactly!
+    w = gen.warp(gen.skill_norm(z_syn))
+    z_back = gen.skill_norm.inverse(gen.unwarp(w))
+    assert torch.allclose(z_back[:, SKILL:], z_syn[:, SKILL:], atol=1e-4)
+
+    # Check flow loss backward on 43D trajectories
+    win = gen.skill_norm(z_syn[:8, None].expand(-1, clock.history, -1))
+    fut = gen.skill_norm(z_syn[:8, None].expand(-1, clock.horizon, -1))
+    cmd = torch.randn(8, 3)
+    losses = contract_loss(gen, win, cmd, fut, free_bits=0.1)
+    assert torch.isfinite(losses["total"])
+    losses["total"].backward()
+
+    # Check save/load roundtrip
+    ckpt_path = tmp_path / "v3_flow.pt"
+    save_v3_flow(
+        ckpt_path, gen, cdims, clock,
+        free_dim=free_dim, source_body="g1", task_name="sidestep", pact_checkpoint="dummy.pt",
+    )
+    gen_loaded, meta = load_v3_flow(ckpt_path, device="cpu")
+    assert meta["free_dim"] == free_dim
+    assert gen_loaded.skill == 43
+
+    # Build a NAO PactDriver with V3PlanRunner (both unsymmetrized and symmetrized!)
+    card, desc, contacts, anchors, drive, q0, mirror = _load_body("nao")
+    pdims = PactDims(
+        observation=3,
+        history=4,
+        width=64,
+        heads=4,
+        op_width=64,
+        anchor_inputs=True,
+        timed_plan=True,
+        impedance_anchor=True,
+        state_anchor=True,
+        decoupled_anchor="radian",
+        free_plan_dim=free_dim,
+    )
+    pol = PactPolicy(pdims).eval()
+    ck = {
+        "kind": "pact",
+        "state": pol.state_dict(),
+        "dims": vars(pdims),
+        "z_mean": np.zeros(SKILL, np.float32),
+        "z_std": np.ones(SKILL, np.float32),
+        "a_mean": np.zeros(SKILL, np.float32),
+        "a_std": np.ones(SKILL, np.float32),
+    }
+    num_envs, view = 3, 4
+    j_count = len(desc.joint_names)
+    for use_mirror in (False, True):
+        for zero_free in (False, True):
+            runner = V3PlanRunner(
+                gen_loaded, free_dim, control_dt=0.02, leg_length=desc.leg_length,
+                view=view, num_envs=num_envs, device="cpu", zero_free=zero_free, seed=0,
+            )
+            drv = PactDriver(
+                ck, desc, contacts, anchors, drive,
+                default_joint_pos=torch.as_tensor(q0),
+                action_joints=slice(None),
+                action_scale=float(card["control"]["action_scale"]),
+                view=view,
+                skill_mean=torch.zeros(SKILL),
+                skill_std=torch.ones(SKILL),
+                control_dt=0.02,
+                num_envs=num_envs,
+                device="cpu",
+                mirror=mirror if use_mirror else None,
+                v3_runner=runner,
+            )
+            policy_obs = torch.zeros(num_envs, 64 + view * (SKILL + 3) + SKILL)
+            q = torch.as_tensor(q0)[None].expand(num_envs, -1).clone()
+            qd = torch.zeros(num_envs, j_count)
+            tgt = q.clone()
+            grav = torch.tensor([[0.0, 0.0, -1.0]]).expand(num_envs, -1)
+            omega = torch.zeros(num_envs, 3)
+            command = torch.tensor([[0.0, 0.25, 0.0]]).expand(num_envs, -1)
+            act = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
+            assert act.shape == (num_envs, j_count)
+            assert torch.isfinite(act).all()
+            drv.reset(torch.tensor([0]))
+            act2 = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
+            assert torch.isfinite(act2).all()

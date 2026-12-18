@@ -162,6 +162,17 @@ parser.add_argument(
     help="Deploy --pact-model averaged with its sagittal mirror (Reynolds projection, matching symmetrize_actor.py).",
 )
 parser.add_argument(
+    "--pact-v3-generator",
+    type=Path,
+    default=None,
+    help="PACT v3 43D hybrid Flow Matching generator (Z=[z_phys, z_free]) run inside PactDriver.",
+)
+parser.add_argument(
+    "--pact-v3-zero-free",
+    action="store_true",
+    help="Ablation with --pact-v3-generator: zero the z_free plan channels while keeping z_phys.",
+)
+parser.add_argument(
     "--teacher-share",
     type=float,
     default=0.0,
@@ -266,10 +277,28 @@ def make_pact(inner, term, robot):
         if args_cli.pact_symmetrize
         else None
     )
+    v3_runner = None
+    if args_cli.pact_v3_generator is not None:
+        from humanoid_transfer.transfer.latent.pact.v3_flow import V3PlanRunner, load_v3_flow
+
+        gen_v3, meta_v3 = load_v3_flow(args_cli.pact_v3_generator, inner.device)
+        v3_runner = V3PlanRunner(
+            gen_v3,
+            int(meta_v3["free_dim"]),
+            float(inner.step_dt),
+            float(descriptor.leg_length),
+            term.view,
+            inner.num_envs,
+            inner.device,
+            zero_free=bool(args_cli.pact_v3_zero_free),
+            seed=args_cli.seed,
+        )
     print(
         f"[capture] PACT {args_cli.pact_model} drives {body}; view {term.view}, units "
         f"{term.cfg.observe_units or 'the contract'}"
         f"{', symmetrised' if mirror is not None else ''}"
+        f"{f', v3_flow={args_cli.pact_v3_generator.name}' if v3_runner is not None else ''}"
+        f"{' (zero_free)' if args_cli.pact_v3_zero_free else ''}"
     )
     return PactDriver(
         checkpoint,
@@ -287,6 +316,7 @@ def make_pact(inner, term, robot):
         inner.num_envs,
         inner.device,
         mirror=mirror,
+        v3_runner=v3_runner,
     )
 
 
@@ -372,6 +402,7 @@ def main() -> int:
                 robot.data.joint_pos_target,
                 robot.data.projected_gravity_b,
                 robot.data.root_ang_vel_b,
+                command=term.command,
             )
         return torch.where(teacher_driven[:, None], teacher, student), teacher
 

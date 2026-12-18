@@ -80,6 +80,7 @@ class PactDriver:
         num_envs: int,
         device: torch.device | str,
         mirror=None,
+        v3_runner=None,
     ) -> None:
         kind = checkpoint.get("kind", "pact")
         self.routing: dict = {}
@@ -123,6 +124,10 @@ class PactDriver:
         self.decoupled_anchor = (
             str(getattr(dims, "decoupled_anchor", "")) if self.impedance_anchor else ""
         )
+        self.free_plan_dim = int(getattr(dims, "free_plan_dim", 0)) if kind == "pact" else 0
+        self.leg_length = float(descriptor.leg_length)
+        self.speed_unit = float(math.sqrt(GRAVITY * self.leg_length))
+        self.control_dt = float(control_dt)
         self.anchors, self.drive = anchors.to(device), drive.to(device)
         self.q0 = default_joint_pos.to(device)
         self.action_joints = action_joints
@@ -142,6 +147,8 @@ class PactDriver:
         self.imu_history = torch.zeros(num_envs, history, 6, device=device)
         self.fresh = torch.ones(num_envs, dtype=torch.bool, device=device)
         self.symmetrize = mirror is not None
+        self.v3_runner = v3_runner
+        self._m_free = None
         if mirror is not None:
             self._m_joints = as_t(mirror.joints)
             self._m_offset = as_t(mirror.offset)
@@ -151,10 +158,24 @@ class PactDriver:
             self._m_z = as_t(mirror.z)
             self._m_path = as_t(mirror.path(np.eye(3, dtype=np.float32)))
             self._m_wrench = as_t(mirror.wrench_matrix)
+            if v3_runner is not None:
+                from humanoid_transfer.transfer.latent.pact.align import free_mirror_sign
+
+                self._m_free = free_mirror_sign(v3_runner.free_dim, device=self.device)
 
     def reset(self, ids: torch.Tensor) -> None:
         """Environments ``ids`` start an episode: their history refills on the next step."""
         self.fresh[ids] = True
+        if self.v3_runner is not None:
+            self.v3_runner.reset(ids)
+
+    @staticmethod
+    def _path_from_phys(plan_phys: torch.Tensor, dt_star: float) -> torch.Tensor:
+        """Integrate dimensionless ``(vx, vy, wz)`` from a raw ``z_phys`` plan into ``(N, V, 3)``."""
+        vx = plan_phys[..., S["com_velocity"].start]
+        vy = plan_phys[..., S["com_velocity"].start + 1]
+        wz = plan_phys[..., S["base_angular_velocity"].start + 2]
+        return torch.cumsum(torch.stack([vx, vy, wz], dim=-1) * dt_star, dim=1)
 
     @torch.no_grad()
     def __call__(
@@ -165,6 +186,7 @@ class PactDriver:
         target: torch.Tensor,
         gravity: torch.Tensor,
         omega: torch.Tensor,
+        command: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``-> (N, action_dim)`` in the action term's units."""
         n = q.shape[0]
@@ -187,6 +209,19 @@ class PactDriver:
         anchor = anchor_inputs(self.anchors, self.drive, q, qd, gravity, omega, target)
         tail = policy_obs[:, policy_obs.shape[-1] - (self.view * (SKILL + 3) + SKILL) :]
         upcoming, estimate, path = plan_from_view(tail, self.view, self.skill_mean, self.skill_std)
+        cmd_froude = None
+        if self.v3_runner is not None:
+            if command is None:
+                cmd_froude = q.new_zeros(n, 3)
+            else:
+                cmd_froude = torch.stack(
+                    [
+                        command[:, 0] / self.speed_unit,
+                        command[:, 1] / self.speed_unit,
+                        command[:, 2] * self.time_unit,
+                    ],
+                    dim=-1,
+                )
         if not self.symmetrize:
             mask = torch.ones(n, self.view, dtype=torch.bool, device=self.device)
             extra = dict(self.routing)
@@ -195,6 +230,17 @@ class PactDriver:
                     self._emb_one[0].expand(n, -1, -1),
                     self._emb_one[1].expand(n, -1, -1),
                 )
+            if self.v3_runner is not None:
+                z_free_now = self.model.encode_z_free(
+                    self.table.take(torch.zeros(n, dtype=torch.long, device=self.device)),
+                    self.joint_history,
+                    self.imu_history,
+                    (anchor - self.a_mean) / self.a_std,
+                    emb_cached=extra.get("emb_cached"),
+                )
+                upcoming, plan_free = self.v3_runner.step(estimate, z_free_now, cmd_froude)
+                path = self._path_from_phys(upcoming, self.control_dt / self.time_unit)
+                extra["plan_free"] = plan_free
             if self.impedance_anchor:
                 phys = self.drive.operational_anchor_from_ratio(q, gravity, commanded)
                 phys["alpha_dt"] = q.new_full((n,), self.alpha_dt)
@@ -243,6 +289,28 @@ class PactDriver:
                 self._emb_one[0].expand(n2, -1, -1),
                 self._emb_one[1].expand(n2, -1, -1),
             )
+        if self.v3_runner is not None:
+            # Sample ONE coherent 43D plan and mirror it deterministically via (M_z, M_free),
+            # matching the exact Z_2 sagittal equivariance trained on z_free (no dual-sampler conflict).
+            z_free_now = self.model.encode_z_free(
+                self.table.take(torch.zeros(n, dtype=torch.long, device=self.device)),
+                self.joint_history,
+                self.imu_history,
+                (anchor - self.a_mean) / self.a_std,
+                emb_cached=(
+                    self._emb_one[0].expand(n, -1, -1),
+                    self._emb_one[1].expand(n, -1, -1),
+                )
+                if self._emb_one is not None
+                else None,
+            )
+            dt_star = self.control_dt / self.time_unit
+            upcoming, pf_orig = self.v3_runner.step(estimate, z_free_now, cmd_froude)
+            path = self._path_from_phys(upcoming, dt_star)
+            up_m = upcoming @ self._m_z.T
+            pf_m = pf_orig * self._m_free
+            path_m = path @ self._m_path.T
+            extra["plan_free"] = torch.cat([pf_orig, pf_m], dim=0)
         if self.impedance_anchor:
             phys = self.drive.operational_anchor_from_ratio(q, gravity, commanded)
             phys_2 = {

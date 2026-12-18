@@ -331,9 +331,12 @@ def test_43d_flow_matching_and_pact_driver_integration(tmp_path: Path):
             grav = torch.tensor([[0.0, 0.0, -1.0]]).expand(num_envs, -1)
             omega = torch.zeros(num_envs, 3)
             command = torch.tensor([[0.0, 0.25, 0.0]]).expand(num_envs, -1)
-            act = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
+            # Replicate exact capture_contract.py InferenceMode + outside-InferenceMode reset sequence!
+            with torch.inference_mode():
+                act = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
             assert act.shape == (num_envs, j_count)
             assert torch.isfinite(act).all()
             drv.reset(torch.tensor([0]))
-            act2 = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
+            with torch.inference_mode():
+                act2 = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
             assert torch.isfinite(act2).all()

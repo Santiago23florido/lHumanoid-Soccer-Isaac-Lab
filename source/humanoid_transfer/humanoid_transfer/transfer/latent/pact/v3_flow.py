@@ -331,10 +331,11 @@ class V3PlanRunner:
         )  # (view,)
 
     def reset(self, ids: torch.Tensor) -> None:
-        self.fresh[ids] = True
-        self.plan_age[ids] = self.commit_time + 1.0
+        with torch.inference_mode(False), torch.no_grad():
+            idx = ids.detach().clone().to(device=self.device, dtype=torch.long)
+            self.fresh[idx] = True
+            self.plan_age[idx] = self.commit_time + 1.0
 
-    @torch.no_grad()
     def step(
         self,
         z_phys_raw: torch.Tensor,
@@ -342,44 +343,48 @@ class V3PlanRunner:
         command_froude: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Advance rolling history, redraw due plans, and return ``(plan_phys, plan_free)``."""
-        z_raw = torch.cat([z_phys_raw, z_free], dim=-1)
-        z_norm = self.generator.skill_norm(z_raw)
-        self.history = torch.roll(self.history, -1, dims=1)
-        self.history[:, -1] = z_norm
-        if self.fresh.any():
-            f = self.fresh
-            self.history[f] = z_norm[f][:, None, :].expand(-1, self.hist_len, -1)
-            self.fresh[:] = False
+        # Exit inference_mode so persistent buffers (history, plan, plan_age, fresh) remain
+        # normal tensors and can be safely updated across inference_mode / reset boundaries.
+        with torch.inference_mode(False), torch.no_grad():
+            z_raw = torch.cat([z_phys_raw.detach().clone(), z_free.detach().clone()], dim=-1)
+            cmd = command_froude.detach().clone()
+            z_norm = self.generator.skill_norm(z_raw)
+            self.history.copy_(torch.roll(self.history, -1, dims=1))
+            self.history[:, -1] = z_norm
+            if self.fresh.any():
+                f = self.fresh
+                self.history[f] = z_norm[f][:, None, :].expand(-1, self.hist_len, -1)
+                self.fresh[:] = False
 
-        due = self.plan_age >= self.commit_time - 1e-6
-        if due.any():
-            ids = torch.nonzero(due).flatten()
-            h_sub = self.history[ids]
-            w_sub = (1.0 - self._h_w1) * h_sub[:, self._h_i0] + self._h_w1 * h_sub[:, self._h_i1]
-            noise = torch.randn(
-                len(ids), self.generator.noise_size, generator=self.rng, device=self.device
-            )
-            self.plan_anchor[ids] = h_sub[:, -1:]
-            self.plan[ids] = self.generator.sample(w_sub, command_froude[ids], noise)
-            self.plan_age[ids] = 0.0
+            due = self.plan_age >= self.commit_time - 1e-6
+            if due.any():
+                ids = torch.nonzero(due).flatten()
+                h_sub = self.history[ids]
+                w_sub = (1.0 - self._h_w1) * h_sub[:, self._h_i0] + self._h_w1 * h_sub[:, self._h_i1]
+                noise = torch.randn(
+                    len(ids), self.generator.noise_size, generator=self.rng, device=self.device
+                )
+                self.plan_anchor[ids] = h_sub[:, -1:]
+                self.plan[ids] = self.generator.sample(w_sub, cmd[ids], noise)
+                self.plan_age[ids] = 0.0
 
-        # Interpolate knots [plan_anchor (t=0), plan[:, 0] (t=1), ..., plan[:, H-1] (t=H)]
-        knots = torch.cat([self.plan_anchor, self.plan], dim=1)
-        lead_grid = (self.plan_age[:, None] + self._view_lead[None, :]) / self.grid_step
-        max_idx = self.generator.horizon
-        i0 = lead_grid.floor().long().clamp(0, max_idx)
-        i1 = (i0 + 1).clamp(0, max_idx)
-        w1 = (lead_grid - i0.float()).clamp(0.0, 1.0)[..., None]
-        row_idx = torch.arange(self.num_envs, device=self.device)[:, None]
-        plan_norm = (1.0 - w1) * knots[row_idx, i0] + w1 * knots[row_idx, i1]
-        plan_raw = self.generator.skill_norm.inverse(plan_norm)
-        self.plan_age = self.plan_age + self.dt_star
+            # Interpolate knots [plan_anchor (t=0), plan[:, 0] (t=1), ..., plan[:, H-1] (t=H)]
+            knots = torch.cat([self.plan_anchor, self.plan], dim=1)
+            lead_grid = (self.plan_age[:, None] + self._view_lead[None, :]) / self.grid_step
+            max_idx = self.generator.horizon
+            i0 = lead_grid.floor().long().clamp(0, max_idx)
+            i1 = (i0 + 1).clamp(0, max_idx)
+            w1 = (lead_grid - i0.float()).clamp(0.0, 1.0)[..., None]
+            row_idx = torch.arange(self.num_envs, device=self.device)[:, None]
+            plan_norm = (1.0 - w1) * knots[row_idx, i0] + w1 * knots[row_idx, i1]
+            plan_raw = self.generator.skill_norm.inverse(plan_norm)
+            self.plan_age.add_(self.dt_star)
 
-        plan_phys = plan_raw[..., :SKILL]
-        plan_free = plan_raw[..., SKILL:].clamp(-1.0, 1.0)
-        if self.zero_free:
-            plan_free = torch.zeros_like(plan_free)
-        return plan_phys, plan_free
+            plan_phys = plan_raw[..., :SKILL]
+            plan_free = plan_raw[..., SKILL:].clamp(-1.0, 1.0)
+            if self.zero_free:
+                plan_free = torch.zeros_like(plan_free)
+            return plan_phys, plan_free
 
 
 __all__ = ["V3PlanRunner", "encode_expert_capture", "load_v3_flow", "save_v3_flow"]

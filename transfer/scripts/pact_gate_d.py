@@ -99,6 +99,7 @@ from humanoid_transfer.transfer.latent.pact.align import (  # noqa: E402
     canonicalize_z_free,
     free_mirror_sign,
     paired_alignment_loss,
+    per_body_vicreg_loss,
     phase_group_ids,
     update_dual_adversary,
     vicreg_loss,
@@ -642,14 +643,14 @@ def main() -> int:
     parser.add_argument(
         "--align-free-weight",
         type=float,
-        default=0.5,
+        default=0.25,
         help="Weight of paired (probe, phase) cross-embodiment alignment loss on z_free",
     )
     parser.add_argument(
         "--vicreg-weight",
         type=float,
-        default=0.25,
-        help="Weight of VICReg variance/covariance anti-collapse regularizer on z_free",
+        default=1.0,
+        help="Weight of per-body VICReg variance/covariance anti-collapse regularizer on z_free",
     )
     parser.add_argument(
         "--adv-body-weight",
@@ -1057,7 +1058,10 @@ def main() -> int:
         z_free_cache: list[torch.Tensor] = []
         z_free_cache_m: list[torch.Tensor] = []
         adversary = None
-        dual_adv = DualAscent(rate=0.05, value=0.0)
+        z_free_dyn_head = None
+        dual_adv = DualAscent(rate=0.15, value=0.05)
+        v3_step = [0]
+        v3_warmup = max(1, min(2000, args.steps // 3))
         v3_stats: dict[str, float] = {"cos": 0.0, "adv_acc": 0.0, "dual": 0.0, "std": 0.0}
         body_to_cls = {b_idx: c_idx for c_idx, b_idx in enumerate(train_index)}
         cls_lookup = torch.full((len(bodies),), -1, dtype=torch.long, device=device)
@@ -1068,6 +1072,8 @@ def main() -> int:
             for b in bodies:
                 z_free_cache.append(torch.zeros((len(b.label), free_dim), dtype=torch.float16, device=device))
                 z_free_cache_m.append(torch.zeros((len(b.label), free_dim), dtype=torch.float16, device=device))
+            if not args.adapt:
+                z_free_dyn_head = nn.Linear(free_dim, SKILL).to(device)
             if args.adv_body_weight > 0 and len(train_index) >= 2 and not args.adapt:
                 adversary = BodyAdversary(free_dim, len(train_index)).to(device)
 
@@ -1126,9 +1132,10 @@ def main() -> int:
             return pf_u
 
         def on_step_v3(step: int) -> None:
+            v3_step[0] = step
             if free_dim <= 0:
                 return
-            if (step == 0 and init is not None) or step == 200 or (step > 0 and step % 1000 == 0):
+            if (step == 0 and init is not None) or step == 100 or (step > 0 and step % 1000 == 0):
                 refresh_z_free_cache()
             if step > 0 and (step % 2000 == 0 or step == args.steps - 1):
                 print(
@@ -1273,25 +1280,43 @@ def main() -> int:
                     zf_canon = canonicalize_z_free(zf, flip_all)
                     train_cls = cls_lookup[which]
                     gids = phase_group_ids(probe_all, phase_all, flipped=None)
+                    ramp = min(1.0, float(v3_step[0]) / float(v3_warmup)) if init is None else 1.0
+                    # Per-body VICReg on raw zf: forbids both constant collapse and flip-sign cheating
+                    if args.vicreg_weight > 0:
+                        loss = loss + args.vicreg_weight * per_body_vicreg_loss(
+                            zf, train_cls, len(train_index), std_target=0.45
+                        )
+                    # Lightweight morphology-invariant future dynamic readout keeps z_free task-rich
+                    if z_free_dyn_head is not None:
+                        dyn_target = x["plan"][:, 0].float()
+                        loss = loss + 0.15 * (z_free_dyn_head(zf) - dyn_target).square().mean()
                     if args.align_free_weight > 0 and len(train_index) >= 2:
                         l_align, a_st = paired_alignment_loss(zf_canon, train_cls, gids, len(train_index))
-                        loss = loss + args.align_free_weight * l_align
+                        loss = loss + (args.align_free_weight * ramp) * l_align
                         if a_st["align_frac"] > 0:
                             v3_stats["cos"] = a_st["cross_cos"]
-                    if args.vicreg_weight > 0:
-                        loss = loss + args.vicreg_weight * vicreg_loss(zf_canon)
                     if adversary is not None:
-                        l_adv, adv_acc = adversary_loss(adversary, zf_canon, train_cls, dual_adv.value)
+                        l_adv, adv_acc = adversary_loss(
+                            adversary, zf_canon, train_cls, dual_adv.value * ramp
+                        )
                         loss = loss + args.adv_body_weight * l_adv
                         update_dual_adversary(dual_adv, adv_acc, len(train_index), len(zf_canon))
                         v3_stats["adv_acc"] = adv_acc
                         v3_stats["dual"] = dual_adv.value
                     with torch.no_grad():
-                        v3_stats["std"] = float(zf_canon.std(dim=0).mean().item())
+                        b_stds = [zf[train_cls == bi].std(dim=0).mean() for bi in range(len(train_index)) if (train_cls == bi).sum() > 2]
+                        v3_stats["std"] = float(torch.stack(b_stds).mean().item()) if b_stds else 0.0
                 return loss
 
-        adv_params = list(adversary.parameters()) if adversary is not None else None
-        seconds[arm] = fit(model, step_shared, arm, tuned, extra_params=adv_params, on_step=on_step_v3)
+        extra_v3_params = []
+        if adversary is not None:
+            extra_v3_params.extend(adversary.parameters())
+        if z_free_dyn_head is not None:
+            extra_v3_params.extend(z_free_dyn_head.parameters())
+        seconds[arm] = fit(
+            model, step_shared, arm, tuned,
+            extra_params=(extra_v3_params or None), on_step=on_step_v3,
+        )
         model.eval()
         refresh_z_free_cache()
         params[arm] = sum(p.numel() for p in model.parameters())

@@ -182,7 +182,7 @@ def paired_alignment_loss(
     mse = (z_act - proto).square().mean()
     cos_sim = F.cosine_similarity(z_act, proto, dim=-1, eps=1e-6)
     cos_loss = (1.0 - cos_sim).mean()
-    loss = 0.5 * mse + 0.5 * cos_loss
+    loss = mse + 0.25 * cos_loss
     stats = {
         "align_frac": float(has_other.float().mean().item()),
         "cross_cos": float(cos_sim.mean().item()),
@@ -201,7 +201,29 @@ def vicreg_loss(z_free: torch.Tensor, std_target: float = 0.45) -> torch.Tensor:
     dim = cov.shape[0]
     off_diag = cov - torch.diag(torch.diag(cov))
     cov_loss = off_diag.square().sum() / max(dim * (dim - 1), 1)
-    return var_loss + 0.5 * cov_loss
+    return var_loss + cov_loss
+
+
+def per_body_vicreg_loss(
+    z_free: torch.Tensor,
+    body_ids: torch.Tensor,
+    num_bodies: int,
+    std_target: float = 0.45,
+) -> torch.Tensor:
+    """Apply :func:`vicreg_loss` separately within every body in the batch.
+
+    Forbids two collapse shortcuts that pooled VICReg permits: (1) encoding body identity
+    into static cluster centers across bodies while keeping within-body variance near zero,
+    and (2) exploiting sagittal flip signs on a constant vector.
+    """
+    losses = []
+    for b in range(num_bodies):
+        mask = body_ids == b
+        if int(mask.sum()) >= 4:
+            losses.append(vicreg_loss(z_free[mask], std_target=std_target))
+    if not losses:
+        return vicreg_loss(z_free, std_target=std_target)
+    return torch.stack(losses).mean()
 
 
 __all__ = [
@@ -212,6 +234,7 @@ __all__ = [
     "canonicalize_z_free",
     "free_mirror_sign",
     "paired_alignment_loss",
+    "per_body_vicreg_loss",
     "phase_group_ids",
     "reverse_gradient",
     "update_dual_adversary",

@@ -224,6 +224,8 @@ def main() -> int:
         stride=args.stride,
         dagger_stride=args.stride,
         min_duty=0.55,
+        labels="",
+        no_impedance_anchor=True,
     )
     bodies = [BodyData(name, bd_args, registry, device=device) for name in names]
     table = stack_bodies([b.descriptor for b in bodies], [b.contacts for b in bodies]).to(device)

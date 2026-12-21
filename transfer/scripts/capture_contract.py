@@ -170,7 +170,12 @@ parser.add_argument(
 parser.add_argument(
     "--pact-v3-zero-free",
     action="store_true",
-    help="Ablation with --pact-v3-generator: zero the z_free plan channels while keeping z_phys.",
+    help="Ablation with --pact-v3-generator: zero the z_free plan channels.",
+)
+parser.add_argument(
+    "--pact-v3-zero-perp",
+    action="store_true",
+    help="Ablation with unified PACT v3.1 generator: project plan_free onto W_phys row space (remove z_perp).",
 )
 parser.add_argument(
     "--teacher-share",
@@ -292,13 +297,16 @@ def make_pact(inner, term, robot):
             inner.device,
             zero_free=bool(args_cli.pact_v3_zero_free),
             seed=args_cli.seed,
+            mode=str(meta_v3.get("mode", "hybrid")),
+            zero_perp=bool(args_cli.pact_v3_zero_perp),
         )
     print(
         f"[capture] PACT {args_cli.pact_model} drives {body}; view {term.view}, units "
         f"{term.cfg.observe_units or 'the contract'}"
         f"{', symmetrised' if mirror is not None else ''}"
-        f"{f', v3_flow={args_cli.pact_v3_generator.name}' if v3_runner is not None else ''}"
+        f"{f', v3_flow={args_cli.pact_v3_generator.name} ({v3_runner.mode})' if v3_runner is not None else ''}"
         f"{' (zero_free)' if args_cli.pact_v3_zero_free else ''}"
+        f"{' (zero_perp)' if args_cli.pact_v3_zero_perp else ''}"
     )
     return PactDriver(
         checkpoint,

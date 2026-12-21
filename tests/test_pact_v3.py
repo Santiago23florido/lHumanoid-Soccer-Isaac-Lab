@@ -340,3 +340,175 @@ def test_43d_flow_matching_and_pact_driver_integration(tmp_path: Path):
             with torch.inference_mode():
                 act2 = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
             assert torch.isfinite(act2).all()
+
+
+def test_pact_v31_unified_effort_zero_bypass_and_pure_latent_runner(tmp_path: Path):
+    """Verify PACT v3.1: (1) strict zero 27D bypass when plan_free is passed,
+    (2) decoupled_anchor='effort' forward/backward + exact Z_2 symmetry in PactDriver,
+    (3) pure_latent (32D) and phys27 (27D) V3PlanRunner + zero_perp under inference_mode."""
+    torch.manual_seed(31)
+    card_g1, desc_g1, c_g1, _, _, _, _ = _load_body("g1")
+    card_nao, desc_nao, c_nao, anchors_nao, drive_nao, q0_nao, mirror_nao = _load_body("nao")
+    table = stack_bodies([desc_g1, desc_nao], [c_g1, c_nao])
+    max_j = table.mask.shape[1]
+
+    free_dim = 32
+    dims = PactDims(
+        observation=3,
+        history=4,
+        width=64,
+        heads=4,
+        op_width=64,
+        anchor_inputs=True,
+        timed_plan=True,
+        impedance_anchor=True,
+        state_anchor=True,
+        decoupled_anchor="effort",
+        free_plan_dim=free_dim,
+        unified_plan=True,
+    )
+    pol = PactPolicy(dims).eval()
+    which = torch.tensor([0, 1, 0, 1])
+    b_batch = table.take(which)
+    B, H, V = 4, 4, 6
+    jo = torch.randn(B, max_j, H, 3) * b_batch.mask[:, :, None, None]
+    imu = torch.randn(B, H, 6)
+    anc = torch.randn(B, SKILL)
+    plan_a = torch.randn(B, V, SKILL)
+    plan_b = torch.randn(B, V, SKILL) * 5.0
+    rel_a = torch.randn(B, V, SKILL)
+    rel_b = torch.randn(B, V, SKILL) * 5.0
+    plan_t = torch.linspace(0.08, 0.48, V)[None].expand(B, -1)
+    plan_path = torch.randn(B, V, 3)
+    plan_mask = torch.ones(B, V, dtype=torch.bool)
+    plan_free = torch.tanh(torch.randn(B, V, free_dim))
+    phys = {
+        "tau_g": torch.randn(B, max_j),
+        "j_eff": torch.randn(B, max_j, 12) * 0.1,
+        "j_pinv": torch.randn(B, max_j, 12) * 0.1,
+        "w_t": torch.randn(B, 12) * 0.1,
+        "k_eff": torch.ones(B, max_j),
+        "tau_eff_dimless": torch.ones(B, max_j),
+        "alpha_dt": torch.full((B,), 0.5),
+    }
+
+    # 1. STRICT ZERO 27D BYPASS: changing raw plan & plan_relative MUST change output by EXACTLY 0.0!
+    _, u_a, aux_a = pol(
+        b_batch, jo, imu, anc, plan_a, rel_a, plan_t, plan_path, plan_mask,
+        phys=phys, plan_free=plan_free, return_aux=True,
+    )
+    _, u_b, _ = pol(
+        b_batch, jo, imu, anc, plan_b, rel_b, plan_t, plan_path, plan_mask,
+        phys=phys, plan_free=plan_free, return_aux=True,
+    )
+    assert torch.allclose(u_a, u_b, atol=0.0, rtol=0.0), "27D bypass detected in unified_plan=True!"
+    assert "delta_u" in aux_a and "z_phys_hat" in aux_a
+    assert aux_a["z_phys_hat"].shape == (B, SKILL)
+
+    # 2. Modifying plan_free MUST change outputs strongly
+    plan_free_2 = -plan_free
+    _, u_c, _ = pol(
+        b_batch, jo, imu, anc, plan_a, rel_a, plan_t, plan_path, plan_mask,
+        phys=phys, plan_free=plan_free_2, return_aux=True,
+    )
+    assert (u_a - u_c).abs().max().item() > 1e-4
+
+    # 3. Auto-lift when plan_free is None works and differs between plan_a and plan_b
+    _, u_lift_a, _ = pol(
+        b_batch, jo, imu, anc, plan_a, rel_a, plan_t, plan_path, plan_mask,
+        phys=phys, plan_free=None, return_aux=True,
+    )
+    _, u_lift_b, _ = pol(
+        b_batch, jo, imu, anc, plan_b, rel_b, plan_t, plan_path, plan_mask,
+        phys=phys, plan_free=None, return_aux=True,
+    )
+    assert (u_lift_a - u_lift_b).abs().max().item() > 1e-4
+
+    # 4. Pure-latent 32D FM generator (warp_loads=False) + PactDriver (symmetrized + zero_perp + phys27)
+    clock = ContractClock(step=0.0774, history=16, horizon=10, commit=4, view=6)
+    cdims_z = ContractDims(
+        skill=free_dim, kind="flow", flow_steps=4, flow_hidden=64, memory=16, channels=32, warp_loads=False
+    )
+    gen_z = ContractGenerator(cdims_z, clock)
+    z_syn = torch.tanh(torch.randn(64, free_dim))
+    gen_z.skill_norm.fit(z_syn)
+    gen_z.command_norm.fit(torch.randn(64, 3))
+    gen_z.residual_norm.fit(torch.randn(64, clock.horizon * free_dim))
+    ckpt_z = tmp_path / "v31_pure_latent.pt"
+    save_v3_flow(
+        ckpt_z, gen_z, cdims_z, clock, free_dim=free_dim, source_body="g1",
+        task_name="sidestep", pact_checkpoint="dummy.pt", mode="pure_latent",
+    )
+    gen_z_loaded, meta_z = load_v3_flow(ckpt_z, device="cpu")
+    assert meta_z["mode"] == "pure_latent" and gen_z_loaded.skill == free_dim
+
+    # Also test phys27 mode
+    cdims_p = ContractDims(
+        skill=SKILL, kind="flow", flow_steps=4, flow_hidden=64, memory=16, channels=32, warp_loads=True
+    )
+    gen_p = ContractGenerator(cdims_p, clock)
+    zp_syn = torch.randn(64, SKILL)
+    zp_syn[:, 22:24] = zp_syn[:, 22:24].abs()
+    gen_p.skill_norm.fit(zp_syn)
+    gen_p.command_norm.fit(torch.randn(64, 3))
+    gen_p.fit_warp(zp_syn)
+    gen_p.residual_norm.fit(torch.randn(64, clock.horizon * SKILL))
+    ckpt_p = tmp_path / "v31_phys27.pt"
+    save_v3_flow(
+        ckpt_p, gen_p, cdims_p, clock, free_dim=0, source_body="g1",
+        task_name="sidestep", pact_checkpoint="", mode="phys27",
+    )
+    gen_p_loaded, meta_p = load_v3_flow(ckpt_p, device="cpu")
+    assert meta_p["mode"] == "phys27" and gen_p_loaded.skill == SKILL
+
+    ck = {
+        "kind": "pact",
+        "state": pol.state_dict(),
+        "dims": vars(dims),
+        "z_mean": np.zeros(SKILL, np.float32),
+        "z_std": np.ones(SKILL, np.float32),
+        "a_mean": np.zeros(SKILL, np.float32),
+        "a_std": np.ones(SKILL, np.float32),
+    }
+    num_envs, view = 3, 4
+    j_count = len(desc_nao.joint_names)
+    policy_obs = torch.zeros(num_envs, 64 + view * (SKILL + 3) + SKILL)
+    q = torch.as_tensor(q0_nao)[None].expand(num_envs, -1).clone()
+    qd = torch.zeros(num_envs, j_count)
+    tgt = q.clone()
+    grav = torch.tensor([[0.0, 0.0, -1.0]]).expand(num_envs, -1)
+    omega = torch.zeros(num_envs, 3)
+    command = torch.tensor([[0.0, 0.25, 0.0]]).expand(num_envs, -1)
+
+    for run_mode, gen_l, fdim, zperp in (
+        ("pure_latent", gen_z_loaded, free_dim, False),
+        ("pure_latent", gen_z_loaded, free_dim, True),
+        ("phys27", gen_p_loaded, 0, False),
+    ):
+        for use_mirror in (False, True):
+            runner = V3PlanRunner(
+                gen_l, fdim, control_dt=0.02, leg_length=desc_nao.leg_length,
+                view=view, num_envs=num_envs, device="cpu", seed=0,
+                mode=run_mode, zero_perp=zperp,
+            )
+            drv = PactDriver(
+                ck, desc_nao, c_nao, anchors_nao, drive_nao,
+                default_joint_pos=torch.as_tensor(q0_nao),
+                action_joints=slice(None),
+                action_scale=float(card_nao["control"]["action_scale"]),
+                view=view,
+                skill_mean=torch.zeros(SKILL),
+                skill_std=torch.ones(SKILL),
+                control_dt=0.02,
+                num_envs=num_envs,
+                device="cpu",
+                mirror=mirror_nao if use_mirror else None,
+                v3_runner=runner,
+            )
+            with torch.inference_mode():
+                act = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
+            assert act.shape == (num_envs, j_count) and torch.isfinite(act).all()
+            drv.reset(torch.tensor([1]))
+            with torch.inference_mode():
+                act2 = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
+            assert torch.isfinite(act2).all()

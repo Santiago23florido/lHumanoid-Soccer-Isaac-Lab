@@ -57,11 +57,13 @@ def save_v3_flow(
     task_name: str,
     pact_checkpoint: str,
     sigma: torch.Tensor | None = None,
+    mode: str = "hybrid",
 ) -> None:
-    """Save a PACT v3 hybrid Flow Matching generator (``skill = 27 + free_dim``)."""
+    """Save a PACT v3 Flow Matching generator (``hybrid``, ``pure_latent``, or ``phys27``)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "kind": "pact_v3_flow",
+        "mode": str(mode),
         "dims": asdict(dims),
         "clock": asdict(clock),
         "free_dim": int(free_dim),
@@ -88,27 +90,25 @@ def load_v3_flow(path: Path, device: torch.device | str = "cpu") -> tuple[Contra
 @torch.no_grad()
 def encode_expert_capture(
     capture_path: Path,
-    pact_ckpt_path: Path,
+    pact_ckpt_path: Path | None,
     repo_root: Path,
     body: str = "g1",
     device: torch.device | str = "cuda",
     include_mirror: bool = True,
     batch_size: int = 4096,
+    mode: str = "auto",
 ) -> dict[str, np.ndarray]:
-    """Encode a single-robot expert capture through a frozen PACT v3 encoder into ``Z = [z_phys, z_free]``.
+    """Encode a single-robot expert capture into Flow Matching training trajectories.
 
-    Returns arrays shaped ``(S, N_out, ...)`` ready for Flow Matching training
-    (``skill_state`` has shape ``(S, N_out, 27 + free_dim)``; when ``include_mirror=True``,
-    sagittally reflected copies of all environments are stacked along the env axis so the
-    resulting Flow Matching generator is sagittally balanced).
+    Modes:
+    - ``"pure_latent"`` (PACT v3.1 ``unified_plan=True``): pure ``z_free (D_free,)`` trajectories
+      in the aligned unified latent space ``Z`` (no 27D concatenation).
+    - ``"hybrid"`` (PACT v3.0): ``[z_phys (27D), z_free (D_free)]``.
+    - ``"phys27"`` (27D-only control): raw ``z_phys (27D)`` with exact sagittal mirror augmentation.
+    - ``"auto"``: selects ``"pure_latent"`` if checkpoint has ``unified_plan=True``, ``"phys27"``
+      if ``pact_ckpt_path is None``, else ``"hybrid"``.
     """
     dev = torch.device(device if torch.cuda.is_available() or str(device) == "cpu" else "cpu")
-    ck = torch.load(pact_ckpt_path, map_location="cpu", weights_only=False)
-    dims = PactDims(**ck["dims"])
-    free_dim = int(dims.free_plan_dim)
-    if free_dim <= 0:
-        raise ValueError(f"{pact_ckpt_path}: checkpoint has free_plan_dim=0 (not a PACT v3 model)")
-
     bodies_reg = {
         k: v
         for k, v in json.loads((repo_root / "transfer/bodies/bodies.json").read_text("utf-8")).items()
@@ -119,6 +119,62 @@ def encode_expert_capture(
     unit = entry.get("leg_length_unit")
     desc = describe(card, leg_length=unit)
     contacts = contact_joints(card)
+
+    data = np.load(capture_path)
+    skill_phys = np.asarray(data["skill_state"], dtype=np.float32)  # (S, N, 27)
+    steps, envs, _ = skill_phys.shape
+    done = np.asarray(data["done"], dtype=bool)
+    terminated = (
+        np.asarray(data["terminated"], dtype=bool) if "terminated" in data.files else done.copy()
+    )
+    command = np.asarray(data["command"], dtype=np.float32)  # (S, N, 3)
+    control_dt = float(data["control_dt"])
+    leg_length = float(unit or data["leg_length"])
+    q0 = (
+        np.asarray(data["default_joint_pos"], dtype=np.float32)
+        if "default_joint_pos" in data.files
+        else np.asarray(card["joints"]["default_pos"], dtype=np.float32)
+    )
+
+    if mode == "auto":
+        if pact_ckpt_path is None:
+            mode = "phys27"
+        else:
+            ck_peek = torch.load(pact_ckpt_path, map_location="cpu", weights_only=False)
+            mode = "pure_latent" if ck_peek.get("dims", {}).get("unified_plan", False) else "hybrid"
+
+    if mode == "phys27":
+        if not include_mirror:
+            return {
+                "skill_state": skill_phys,
+                "command": command,
+                "done": done,
+                "terminated": terminated,
+                "control_dt": np.array(control_dt, dtype=np.float64),
+                "leg_length": np.array(leg_length, dtype=np.float64),
+            }
+        mirror = SampleMirror.for_body(repo_root, body, desc.joint_names, q0)
+        z_phys_m = mirror.skill(skill_phys)
+        cmd_m = command.copy()
+        cmd_m[..., 1] *= -1.0
+        cmd_m[..., 2] *= -1.0
+        return {
+            "skill_state": np.concatenate([skill_phys, z_phys_m], axis=1),
+            "command": np.concatenate([command, cmd_m], axis=1),
+            "done": np.concatenate([done, done], axis=1),
+            "terminated": np.concatenate([terminated, terminated], axis=1),
+            "control_dt": np.array(control_dt, dtype=np.float64),
+            "leg_length": np.array(leg_length, dtype=np.float64),
+        }
+
+    if pact_ckpt_path is None:
+        raise ValueError(f"mode={mode!r} requires pact_ckpt_path")
+    ck = torch.load(pact_ckpt_path, map_location="cpu", weights_only=False)
+    dims = PactDims(**ck["dims"])
+    free_dim = int(dims.free_plan_dim)
+    if free_dim <= 0:
+        raise ValueError(f"{pact_ckpt_path}: checkpoint has free_plan_dim=0 (not a PACT v3 model)")
+
     anchors = KinematicAnchors(card, unit).to(dev)
     drive = DriveLoads(card, anchors).to(dev)
 
@@ -129,18 +185,8 @@ def encode_expert_capture(
     table = stack_bodies([desc], [contacts]).to(dev)
     emb_one = model.embodiment(table)
 
-    data = np.load(capture_path)
-    skill_phys = np.asarray(data["skill_state"], dtype=np.float32)  # (S, N, 27)
-    steps, envs, _ = skill_phys.shape
     q = np.asarray(data["joint_pos"], dtype=np.float32)  # (S, N, J)
     qd = np.asarray(data["joint_vel"], dtype=np.float32)  # (S, N, J)
-    done = np.asarray(data["done"], dtype=bool)
-    terminated = (
-        np.asarray(data["terminated"], dtype=bool) if "terminated" in data.files else done.copy()
-    )
-    command = np.asarray(data["command"], dtype=np.float32)  # (S, N, 3)
-    control_dt = float(data["control_dt"])
-    leg_length = float(unit or data["leg_length"])
     time_unit = math.sqrt(leg_length / GRAVITY)
 
     # Reconstruct projected gravity and base angular velocity
@@ -150,11 +196,6 @@ def encode_expert_capture(
         grav = skill_phys[..., _S_GRAV].copy()
     omega = np.asarray(data["base_ang_vel"], dtype=np.float32)
 
-    q0 = (
-        np.asarray(data["default_joint_pos"], dtype=np.float32)
-        if "default_joint_pos" in data.files
-        else np.asarray(card["joints"]["default_pos"], dtype=np.float32)
-    )
     if "drive_stiffness" in data.files:
         drive.set_drives(
             np.asarray(data["drive_stiffness"], dtype=np.float32),
@@ -235,7 +276,7 @@ def encode_expert_capture(
         return z_out
 
     z_free = _encode_all(joint_step, imu_step, anc_grid)
-    z_full = np.concatenate([skill_phys, z_free], axis=-1)  # (S, N, 27 + free_dim)
+    z_full = z_free if mode == "pure_latent" else np.concatenate([skill_phys, z_free], axis=-1)
 
     if not include_mirror:
         return {
@@ -255,8 +296,11 @@ def encode_expert_capture(
     i_step_m = mirror.imu(imu_step.reshape(-1, 1, 6)).reshape(steps, envs, 6)
     a_step_m = mirror.skill(anc_grid)
     z_free_m = _encode_all(j_step_m, i_step_m, a_step_m)
-    z_phys_m = mirror.skill(skill_phys)
-    z_full_m = np.concatenate([z_phys_m, z_free_m], axis=-1)
+    if mode == "pure_latent":
+        z_full_m = z_free_m
+    else:
+        z_phys_m = mirror.skill(skill_phys)
+        z_full_m = np.concatenate([z_phys_m, z_free_m], axis=-1)
     cmd_m = command.copy()
     cmd_m[..., 1] *= -1.0
     cmd_m[..., 2] *= -1.0
@@ -290,14 +334,25 @@ class V3PlanRunner:
         device: torch.device | str,
         zero_free: bool = False,
         seed: int = 0,
+        mode: str = "hybrid",
+        zero_perp: bool = False,
     ) -> None:
         self.generator = generator.to(device).eval()
+        self.mode = str(mode)
         self.free_dim = int(free_dim)
         self.skill = int(generator.skill)
-        if self.skill != SKILL + self.free_dim:
-            raise ValueError(f"generator.skill={self.skill} != {SKILL} + {self.free_dim}")
+        if self.mode == "pure_latent":
+            if self.skill != self.free_dim or self.free_dim <= 0:
+                raise ValueError(f"pure_latent requires generator.skill == free_dim > 0, got {self.skill} vs {self.free_dim}")
+        elif self.mode == "phys27":
+            if self.skill != SKILL:
+                raise ValueError(f"phys27 requires generator.skill == {SKILL}, got {self.skill}")
+        else:
+            if self.skill != SKILL + self.free_dim:
+                raise ValueError(f"generator.skill={self.skill} != {SKILL} + {self.free_dim}")
         self.device = torch.device(device)
         self.zero_free = bool(zero_free)
+        self.zero_perp = bool(zero_perp)
         self.time_unit = math.sqrt(float(leg_length) / GRAVITY)
         self.dt_star = float(control_dt) / self.time_unit
         self.grid_step = float(generator.grid_step.item())
@@ -336,17 +391,10 @@ class V3PlanRunner:
             self.fresh[idx] = True
             self.plan_age[idx] = self.commit_time + 1.0
 
-    def step(
-        self,
-        z_phys_raw: torch.Tensor,
-        z_free: torch.Tensor,
-        command_froude: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Advance rolling history, redraw due plans, and return ``(plan_phys, plan_free)``."""
-        # Exit inference_mode so persistent buffers (history, plan, plan_age, fresh) remain
-        # normal tensors and can be safely updated across inference_mode / reset boundaries.
+    def _advance(self, z_raw: torch.Tensor, command_froude: torch.Tensor) -> torch.Tensor:
+        """Advance rolling history in ``Z`` space and return interpolated ``plan_raw (N, view, D)``."""
         with torch.inference_mode(False), torch.no_grad():
-            z_raw = torch.cat([z_phys_raw.detach().clone(), z_free.detach().clone()], dim=-1)
+            z_raw = z_raw.detach().clone()
             cmd = command_froude.detach().clone()
             z_norm = self.generator.skill_norm(z_raw)
             self.history.copy_(torch.roll(self.history, -1, dims=1))
@@ -368,7 +416,6 @@ class V3PlanRunner:
                 self.plan[ids] = self.generator.sample(w_sub, cmd[ids], noise)
                 self.plan_age[ids] = 0.0
 
-            # Interpolate knots [plan_anchor (t=0), plan[:, 0] (t=1), ..., plan[:, H-1] (t=H)]
             knots = torch.cat([self.plan_anchor, self.plan], dim=1)
             lead_grid = (self.plan_age[:, None] + self._view_lead[None, :]) / self.grid_step
             max_idx = self.generator.horizon
@@ -379,12 +426,33 @@ class V3PlanRunner:
             plan_norm = (1.0 - w1) * knots[row_idx, i0] + w1 * knots[row_idx, i1]
             plan_raw = self.generator.skill_norm.inverse(plan_norm)
             self.plan_age.add_(self.dt_star)
+            return plan_raw
 
-            plan_phys = plan_raw[..., :SKILL]
-            plan_free = plan_raw[..., SKILL:].clamp(-1.0, 1.0)
-            if self.zero_free:
-                plan_free = torch.zeros_like(plan_free)
-            return plan_phys, plan_free
+    def step_latent(self, z_free: torch.Tensor, command_froude: torch.Tensor) -> torch.Tensor:
+        """Pure unified latent Flow Matching (``mode == 'pure_latent'``): ``-> plan_free (N, view, D)``."""
+        plan_free = self._advance(z_free, command_froude).clamp(-1.0, 1.0)
+        if self.zero_free:
+            plan_free = torch.zeros_like(plan_free)
+        return plan_free
+
+    def step_phys(self, z_phys_raw: torch.Tensor, command_froude: torch.Tensor) -> torch.Tensor:
+        """Pure 27D physical Flow Matching control (``mode == 'phys27'``): ``-> plan_phys (N, view, 27)``."""
+        return self._advance(z_phys_raw, command_froude)
+
+    def step(
+        self,
+        z_phys_raw: torch.Tensor,
+        z_free: torch.Tensor,
+        command_froude: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance rolling history, redraw due plans, and return ``(plan_phys, plan_free)``."""
+        z_raw = torch.cat([z_phys_raw.detach().clone(), z_free.detach().clone()], dim=-1)
+        plan_raw = self._advance(z_raw, command_froude)
+        plan_phys = plan_raw[..., :SKILL]
+        plan_free = plan_raw[..., SKILL:].clamp(-1.0, 1.0)
+        if self.zero_free:
+            plan_free = torch.zeros_like(plan_free)
+        return plan_phys, plan_free
 
 
 __all__ = ["V3PlanRunner", "encode_expert_capture", "load_v3_flow", "save_v3_flow"]

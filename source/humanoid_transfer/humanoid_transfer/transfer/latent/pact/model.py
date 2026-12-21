@@ -115,14 +115,20 @@ class PactDims:
     """Zero out previous-action channel ``joint_obs[..., 2]`` in the state encoder (pure
     kinematic/state-feedback policy without action-history causal confusion)."""
     decoupled_anchor: str = ""
-    """PACT v2.3 decoupled operational-space ZMP prior + dimensionally consistent residual:
+    """PACT v2.3/v3.1 decoupled operational-space ZMP prior + dimensionally consistent residual:
     ``""`` keeps legacy v2.2 coupled torque residual; ``"radian"`` detaches the ZMP torque prior,
     inverts it analytically to ``q_anc``, and learns an unconstrained radian residual ``delta_q``;
-    ``"mgl"`` detaches the ZMP prior and learns a Buckingham-Pi ``m g L`` residual ``delta_mgl``."""
+    ``"mgl"`` detaches the ZMP prior and learns a Buckingham-Pi ``m g L`` residual ``delta_mgl``;
+    ``"effort"`` detaches the ZMP prior and learns a dimensionless actuator-effort residual
+    ``delta_u`` in ``tau_eff`` units (``u_cmd = u_anc + delta_u``)."""
     free_plan_dim: int = 0
-    """PACT v3 hybrid skill latent width ``D_free`` (e.g. 16): projects ``StateEncoder``
-    ``free_tokens`` to a bounded morphology-invariant ``z_free`` in ``[-1, 1]`` and conditions
-    ``JointDecoder`` on future ``z_free`` plan tokens alongside ``z_phys``. 0: disabled (v2.x)."""
+    """PACT v3 skill latent width ``D_free`` (e.g. 16 hybrid or 32 unified): projects
+    ``StateEncoder`` entity tokens to a bounded morphology-invariant ``z_free`` in ``[-1, 1]``.
+    0: disabled (v2.x)."""
+    unified_plan: bool = False
+    """PACT v3.1 no-bypass unified skill latent: ``StateEncoder`` projects all entity tokens into
+    a single morphology-invariant ``z_free`` linearly grounded to 27D physics via ``phys_readout``,
+    and ``JointDecoder`` reads ONLY ``plan_free`` (+ time + path) with ZERO raw ``z_phys`` bypass."""
 
 
 @dataclass
@@ -339,12 +345,22 @@ class StateEncoder(nn.Module):
         self.centroid_head = nn.Linear(w, CENTROID_SIZE)
         self.contact_head = nn.Linear(w, CONTACT_SIZE)
         if dims.free_plan_dim > 0:
-            free_in = dims.free_tokens * w
-            self.free_head = nn.Sequential(
-                nn.LayerNorm(free_in),
-                nn.Linear(free_in, dims.free_plan_dim),
-                nn.Tanh(),
-            )
+            if dims.unified_plan:
+                skill_in = (1 + dims.contacts + dims.free_tokens) * w
+                self.free_head = nn.Sequential(
+                    nn.LayerNorm(skill_in),
+                    nn.Linear(skill_in, w),
+                    nn.GELU(),
+                    nn.Linear(w, dims.free_plan_dim),
+                    nn.Tanh(),
+                )
+            else:
+                free_in = dims.free_tokens * w
+                self.free_head = nn.Sequential(
+                    nn.LayerNorm(free_in),
+                    nn.Linear(free_in, dims.free_plan_dim),
+                    nn.Tanh(),
+                )
 
     def forward(
         self,
@@ -403,8 +419,11 @@ class StateEncoder(nn.Module):
             "contacts": self.contact_head(latent[:, 1 : 1 + contacts]),
         }
         if self.dims.free_plan_dim > 0:
-            free_tok = latent[:, 1 + contacts :]
-            res["z_free"] = self.free_head(free_tok.reshape(batch, -1))
+            if self.dims.unified_plan:
+                res["z_free"] = self.free_head(latent.reshape(batch, -1))
+            else:
+                free_tok = latent[:, 1 + contacts :]
+                res["z_free"] = self.free_head(free_tok.reshape(batch, -1))
         return res
 
 
@@ -416,11 +435,18 @@ class JointDecoder(nn.Module):
         w = dims.width
         self.dims = dims
         values = 2 if dims.timed_plan else 1
-        self.plan_centroid = nn.Linear(values * CENTROID_SIZE, w)
-        self.plan_contact = nn.Linear(values * CONTACT_SIZE, w)
-        self.plan_contact_side = nn.Linear(w, w)
-        if dims.free_plan_dim > 0:
-            self.plan_free = nn.Linear(values * dims.free_plan_dim, w)
+        if dims.unified_plan:
+            if dims.free_plan_dim <= 0:
+                raise ValueError("unified_plan=True requires dims.free_plan_dim > 0")
+            self.plan_free_centroid = nn.Linear(values * dims.free_plan_dim, w)
+            self.plan_free_contact = nn.Linear(values * dims.free_plan_dim, dims.contacts * w)
+            self.plan_contact_side = nn.Linear(w, w)
+        else:
+            self.plan_centroid = nn.Linear(values * CENTROID_SIZE, w)
+            self.plan_contact = nn.Linear(values * CONTACT_SIZE, w)
+            self.plan_contact_side = nn.Linear(w, w)
+            if dims.free_plan_dim > 0:
+                self.plan_free = nn.Linear(values * dims.free_plan_dim, w)
         if dims.timed_plan:
             self.plan_time = nn.Sequential(nn.Linear(1, w), nn.GELU(), nn.Linear(w, w))
             self.plan_path = nn.Linear(3, w)
@@ -460,6 +486,17 @@ class JointDecoder(nn.Module):
         else:
             step = self.step[:steps][None]
         side = self.plan_contact_side(_gather(joints, bodies.contact_joint))
+        if self.dims.unified_plan:
+            values = 2 if self.dims.timed_plan else 1
+            if free is None:
+                raise ValueError("unified_plan=True requires plan_free (no 27D bypass)")
+            c = self.plan_free_centroid(free) + step
+            k = (
+                self.plan_free_contact(free).view(batch, steps, self.dims.contacts, -1)
+                + step[:, :, None]
+                + side[:, None]
+            )
+            return torch.cat([c[:, :, None], k], dim=2).reshape(batch, -1, c.shape[-1])
         c = self.plan_centroid(centroid) + step
         k = self.plan_contact(contacts) + step[:, :, None] + side[:, None]
         if self.dims.free_plan_dim > 0:
@@ -498,7 +535,11 @@ class JointDecoder(nn.Module):
         memory = torch.cat([latent, plan, embodiment], dim=1)
         memory_mask = None
         if plan_mask is not None:
-            per_step = 1 + plan_contacts.shape[2] + (1 if self.dims.free_plan_dim > 0 else 0)
+            per_step = (
+                1 + self.dims.contacts
+                if self.dims.unified_plan
+                else 1 + plan_contacts.shape[2] + (1 if self.dims.free_plan_dim > 0 else 0)
+            )
             memory_mask = torch.cat(
                 [
                     plan_mask.new_ones(latent.shape[:2]),

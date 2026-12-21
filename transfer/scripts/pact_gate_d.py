@@ -492,6 +492,14 @@ class BodyData:
             if "biped_phase" in data.files
             else np.zeros(len(env), np.float32)
         )
+        if "action_executed" in data.files and "action_teacher" in data.files:
+            act_diff = float(
+                np.mean(np.abs(data["action_executed"][t, env] - data["action_teacher"][t, env]))
+            )
+            is_teacher_cap = act_diff < 1e-3
+        else:
+            is_teacher_cap = "action_joints" not in data.files
+        out["is_teacher"] = np.full(len(t), is_teacher_cap, dtype=bool)
         if "probe_index" in data.files:
             probe = data["probe_index"][env]
             if not np.array_equal(probe, env % PROBES):
@@ -631,32 +639,55 @@ def main() -> int:
     parser.add_argument(
         "--decoupled-anchor",
         default="mgl",
-        choices=("", "radian", "mgl"),
-        help="PACT v2.3 decoupled operational-space ZMP prior ('mgl' default, 'radian', or '' legacy v2.2)",
+        choices=("", "radian", "mgl", "effort"),
+        help="PACT v2.3/v3.1 decoupled ZMP prior ('mgl', 'radian', 'effort' dimensionless u_cmd, or '' legacy v2.2)",
     )
     parser.add_argument(
         "--free-plan-dim",
         type=int,
         default=0,
-        help="PACT v3 cross-embodiment aligned free skill latent width D_free (e.g. 16; 0: off)",
+        help="PACT v3 cross-embodiment aligned skill latent width (e.g. 16 hybrid or 32 unified; 0: off)",
+    )
+    parser.add_argument(
+        "--unified-plan",
+        action="store_true",
+        help="PACT v3.1 no-bypass unified skill latent: decoder reads ONLY z_free (no raw 27D z_phys bypass)",
+    )
+    parser.add_argument(
+        "--phys-ground-weight",
+        type=float,
+        default=0.02,
+        help="Weight of linear physical grounding readout W_phys(z_free) -> z_phys_norm (unified_plan)",
+    )
+    parser.add_argument(
+        "--lift-weight",
+        type=float,
+        default=0.02,
+        help="Weight of z_phys -> z_free lift supervision (unified_plan)",
+    )
+    parser.add_argument(
+        "--future-plan-prob",
+        type=float,
+        default=0.50,
+        help="Probability of feeding real future Enc(s_{t+1:t+H}) vs phys_lift(plan_phys) on teacher rows (unified_plan)",
     )
     parser.add_argument(
         "--align-free-weight",
         type=float,
-        default=0.25,
-        help="Weight of paired (probe, phase) cross-embodiment alignment loss on z_free",
+        default=None,
+        help="Weight of paired (probe, phase) alignment loss on z_free (default: 0.03 unified / 0.25 hybrid)",
     )
     parser.add_argument(
         "--vicreg-weight",
         type=float,
-        default=1.0,
-        help="Weight of per-body VICReg variance/covariance anti-collapse regularizer on z_free",
+        default=None,
+        help="Weight of per-body VICReg regularizer on z_free (default: 0.05 unified / 1.0 hybrid)",
     )
     parser.add_argument(
         "--adv-body-weight",
         type=float,
-        default=0.25,
-        help="Weight of Lagrangian GRL body-invariance adversary loss on z_free",
+        default=None,
+        help="Weight of body-invariance adversary loss on z_free (default: 0.005 unified / 0.25 hybrid)",
     )
     parser.add_argument(
         "--free-plan-noise",
@@ -706,6 +737,13 @@ def main() -> int:
         else:
             args.decoupled_anchor = init.get("dims", {}).get("decoupled_anchor", "")
         args.free_plan_dim = int(init.get("dims", {}).get("free_plan_dim", 0))
+        args.unified_plan = bool(init.get("dims", {}).get("unified_plan", False))
+    if args.align_free_weight is None:
+        args.align_free_weight = 0.03 if args.unified_plan else 0.25
+    if args.vicreg_weight is None:
+        args.vicreg_weight = 0.05 if args.unified_plan else 1.0
+    if args.adv_body_weight is None:
+        args.adv_body_weight = 0.005 if args.unified_plan else 0.25
     arms = args.arms.split(",")
     registry = json.loads((REPO / "transfer/bodies/bodies.json").read_text("utf-8"))
     names = [b for b in args.bodies.split(",") if b]
@@ -824,6 +862,8 @@ def main() -> int:
             raw["j_eff"] = b.j_eff[rows].astype(np.float32)
             raw["j_pinv"] = b.j_pinv[rows].astype(np.float32)
             raw["w_t"] = b.w_t[rows].astype(np.float32)
+        if include_meta:
+            raw["z"] = b.z[rows].astype(np.float32)
         flip = np.zeros(n, dtype=bool)
         if augment and args.mirror:  # each sample or its mirror image, at random
             flip = rng.random(n) < 0.5
@@ -846,6 +886,8 @@ def main() -> int:
                     ("j_pinv", m.jacobian),
                     ("w_t", m.wrench),
                 ]
+            if include_meta:
+                ops.append(("z", m.skill))
             for key, reflect in ops:
                 raw[key] = raw[key].copy()
                 raw[key][flip] = reflect(raw[key][flip])
@@ -896,6 +938,8 @@ def main() -> int:
             out_d["probe_id"] = torch.as_tensor(b.probe_id[rows], device=device, dtype=torch.long)
             out_d["phase"] = as_t(b.phase[rows])
             out_d["flip"] = torch.as_tensor(flip, device=device, dtype=torch.bool)
+            out_d["is_teacher"] = torch.as_tensor(b.is_teacher[rows], device=device, dtype=torch.bool)
+            out_d["z_norm"] = as_t((raw["z"] - z_mean) / z_std)
         return out_d
 
     def fit(
@@ -990,6 +1034,7 @@ def main() -> int:
                     timed_plan=True,
                     impedance_anchor=use_imp,
                     free_plan_dim=args.free_plan_dim,
+                    unified_plan=bool(args.unified_plan),
                     **imp_extra,
                     **({"body_tokens": 0} if arm == "pact_nb" else {}),
                 )
@@ -1055,14 +1100,25 @@ def main() -> int:
             return {"body_ids": which} if kind == "hpt" else {}
 
         free_dim = int(getattr(dims, "free_plan_dim", 0)) if kind == "pact" else 0
+        unified_plan = bool(getattr(dims, "unified_plan", False)) if kind == "pact" else False
         z_free_cache: list[torch.Tensor] = []
         z_free_cache_m: list[torch.Tensor] = []
         adversary = None
+        opt_adv = None
         z_free_dyn_head = None
         dual_adv = DualAscent(rate=0.15, value=0.05)
         v3_step = [0]
         v3_warmup = max(1, min(2000, args.steps // 3))
-        v3_stats: dict[str, float] = {"cos": 0.0, "adv_acc": 0.0, "dual": 0.0, "std": 0.0}
+        v3_stats: dict[str, float] = {
+            "cos": 0.0,
+            "adv_acc": 0.0,
+            "dual": 0.0,
+            "std": 0.0,
+            "bc": 0.0,
+            "aux": 0.0,
+            "phys_mse": 0.0,
+            "lift_mse": 0.0,
+        }
         body_to_cls = {b_idx: c_idx for c_idx, b_idx in enumerate(train_index)}
         cls_lookup = torch.full((len(bodies),), -1, dtype=torch.long, device=device)
         for b_idx, c_idx in body_to_cls.items():
@@ -1072,10 +1128,12 @@ def main() -> int:
             for b in bodies:
                 z_free_cache.append(torch.zeros((len(b.label), free_dim), dtype=torch.float16, device=device))
                 z_free_cache_m.append(torch.zeros((len(b.label), free_dim), dtype=torch.float16, device=device))
-            if not args.adapt:
+            if not args.adapt and not unified_plan:
                 z_free_dyn_head = nn.Linear(free_dim, SKILL).to(device)
             if args.adv_body_weight > 0 and len(train_index) >= 2 and not args.adapt:
                 adversary = BodyAdversary(free_dim, len(train_index)).to(device)
+                if unified_plan:
+                    opt_adv = torch.optim.AdamW(adversary.parameters(), lr=1e-3, weight_decay=1e-4)
 
         def refresh_z_free_cache() -> None:
             if free_dim <= 0:
@@ -1089,6 +1147,8 @@ def main() -> int:
                     else (None, None)
                 )
                 for b_i, b in enumerate(bodies):
+                    if args.adapt and b_i != added:
+                        continue
                     j_i = b.joint_obs.shape[1]
                     n_total = len(b.label)
                     step_sz = 4096
@@ -1135,12 +1195,27 @@ def main() -> int:
             v3_step[0] = step
             if free_dim <= 0:
                 return
-            if (step == 0 and init is not None) or step == 100 or (step > 0 and step % 1000 == 0):
+            if unified_plan:
+                refresh_due = (
+                    (step == 0 and init is not None)
+                    or step == 200
+                    or step == 500
+                    or (step > 0 and step % 500 == 0)
+                )
+            else:
+                refresh_due = (step == 0 and init is not None) or step == 100 or (step > 0 and step % 1000 == 0)
+            if refresh_due:
                 refresh_z_free_cache()
             if step > 0 and (step % 2000 == 0 or step == args.steps - 1):
+                extra_s = (
+                    f" bc={v3_stats['bc']:.4f} aux={v3_stats['aux']:.4f} "
+                    f"phys={v3_stats['phys_mse']:.4f} lift={v3_stats['lift_mse']:.4f}"
+                    if unified_plan
+                    else ""
+                )
                 print(
                     f"  [v3] z_free std={v3_stats['std']:.3f} cross_cos={v3_stats['cos']:.3f} "
-                    f"adv_acc={v3_stats['adv_acc']:.3f} dual_lam={v3_stats['dual']:.3f}",
+                    f"adv_acc={v3_stats['adv_acc']:.3f} dual_lam={v3_stats['dual']:.3f}{extra_s}",
                     flush=True,
                 )
 
@@ -1177,17 +1252,38 @@ def main() -> int:
                 probe_all = x.pop("probe_id")
                 phase_all = x.pop("phase")
                 flip_all = x.pop("flip")
+                is_teacher_all = x.pop("is_teacher")
+                z_norm_all = x.pop("z_norm")
                 pf_parts = []
                 for idx_pos, b_i in enumerate(train_index):
                     sl = slice(idx_pos * per, (idx_pos + 1) * per)
                     pf_parts.append(lookup_plan_free(b_i, fut_all[sl], flip_all[sl]))
-                pf = torch.cat(pf_parts, dim=0)
-                if args.free_plan_noise > 0:
-                    pf = (pf + args.free_plan_noise * torch.randn_like(pf)).clamp(-1.0, 1.0)
-                if args.free_plan_drop > 0 and not args.adapt:
-                    keep_pf = (torch.rand(pf.shape[0], 1, 1, device=device) >= args.free_plan_drop).to(pf.dtype)
-                    pf = pf * keep_pf
-                extra["plan_free"] = pf * x["plan_mask"][..., None].to(pf.dtype)
+                pf_fut = torch.cat(pf_parts, dim=0)
+                if unified_plan:
+                    # Unified PACT v3.1: mix real future Enc(s_{t+1:t+H}) on teacher rows with
+                    # detached phys_lift(plan_phys) so decoder reads ONLY aligned Z (zero bypass,
+                    # zero falling-student contamination on DAgger rows).
+                    with torch.no_grad():
+                        pf_lift = model.lift_phys(x["plan"])
+                    cache_ready = (init is not None) or (v3_step[0] >= 500)
+                    if cache_ready and args.future_plan_prob > 0.0:
+                        use_fut = is_teacher_all & (
+                            torch.rand(pf_fut.shape[0], device=device) < args.future_plan_prob
+                        )
+                    else:
+                        use_fut = torch.zeros(pf_fut.shape[0], dtype=torch.bool, device=device)
+                    pf = torch.where(use_fut[:, None, None], pf_fut, pf_lift)
+                    if args.free_plan_noise > 0:
+                        pf = (pf + args.free_plan_noise * torch.randn_like(pf)).clamp(-1.0, 1.0)
+                    extra["plan_free"] = pf * x["plan_mask"][..., None].to(pf.dtype)
+                else:
+                    pf = pf_fut
+                    if args.free_plan_noise > 0:
+                        pf = (pf + args.free_plan_noise * torch.randn_like(pf)).clamp(-1.0, 1.0)
+                    if args.free_plan_drop > 0 and not args.adapt:
+                        keep_pf = (torch.rand(pf.shape[0], 1, 1, device=device) >= args.free_plan_drop).to(pf.dtype)
+                        pf = pf * keep_pf
+                    extra["plan_free"] = pf * x["plan_mask"][..., None].to(pf.dtype)
                 extra["return_aux"] = True
             if not args.adapt:
                 # Copycat-breaking action-history regularization applied uniformly across every
@@ -1229,9 +1325,12 @@ def main() -> int:
                 aux = res[2] if len(res) == 3 else {}
                 if use_imp:
                     out_learned, out_pred = res[0], res[1]
-                    taught_r = torch.tanh(gain_table[which] * label + offset)
+                    u_taught = gain_table[which] * label + offset
+                    taught_r = torch.tanh(u_taught)
                     anc_r = torch.tanh(aux["tau_anchor"] * inv_teff_table[which])
-                    if dec_mode == "radian":
+                    if dec_mode == "effort":
+                        pred_r = torch.tanh(out_pred)
+                    elif dec_mode == "radian":
                         pred_r = torch.tanh(gain_table[which] * out_pred + offset)
                     else:
                         pred_r = torch.tanh(out_pred * inv_teff_table[which])
@@ -1244,12 +1343,24 @@ def main() -> int:
                         / (aw_batch > 0).sum(1).clamp_min(1)
                     ).mean() * 0.05
                     reg_op = aux["op_out"].square().mean()
-                    if dec_mode in ("radian", "mgl"):
-                        d_key = "delta_q" if dec_mode == "radian" else "delta_mgl"
+                    if dec_mode in ("radian", "mgl", "effort"):
+                        d_key = (
+                            "delta_u"
+                            if dec_mode == "effort"
+                            else ("delta_q" if dec_mode == "radian" else "delta_mgl")
+                        )
                         reg_delta = aux[d_key].square()[moved].mean()
                         anc_w = 0.1 if args.adapt else 0.5
                         loss = bc + anc_w * bc_anc + 1e-4 * reg_delta + 2e-4 * reg_op
-                        if dec_mode == "radian":
+                        if dec_mode == "effort":
+                            # Dimensionless unsaturated effort fidelity (prevents tanh saturation
+                            # on stiff NAO joints without penalising soft H1 ankles).
+                            u_mse = (
+                                ((out_pred.clamp(-4.0, 4.0) - u_taught.clamp(-4.0, 4.0)).square() * moved).sum(1)
+                                / moved.sum(1).clamp_min(1)
+                            ).mean()
+                            loss = loss + 0.002 * u_mse
+                        elif dec_mode == "radian":
                             # Preserve direct radian gradient on high-stiffness joints (e.g. NAO ankles)
                             # where |u| > 2.5 saturates tanh(u) in bc.
                             rad_mse = (
@@ -1281,35 +1392,73 @@ def main() -> int:
                     train_cls = cls_lookup[which]
                     gids = phase_group_ids(probe_all, phase_all, flipped=None)
                     ramp = min(1.0, float(v3_step[0]) / float(v3_warmup)) if init is None else 1.0
+                    dg_scale = 0.5 if (init is not None and unified_plan) else 1.0
+                    aux_loss = zf.new_zeros(())
+                    if unified_plan:
+                        # Linear physical grounding readout W_phys(z_free) -> z_true_norm (27D)
+                        z_phys_hat = aux["z_phys_hat"].float()
+                        l_phys = (z_phys_hat - z_norm_all.float()).square().mean()
+                        aux_loss = aux_loss + args.phys_ground_weight * l_phys
+                        v3_stats["phys_mse"] = float(l_phys.item())
+                        # Lift supervision phys_lift(z_true_norm) -> z_free.detach()
+                        l_lift = (model.lift_phys(z_norm_all).float() - zf.detach()).square().mean()
+                        aux_loss = aux_loss + args.lift_weight * l_lift
+                        v3_stats["lift_mse"] = float(l_lift.item())
                     # Per-body VICReg on raw zf: forbids both constant collapse and flip-sign cheating
                     if args.vicreg_weight > 0:
-                        loss = loss + args.vicreg_weight * per_body_vicreg_loss(
+                        aux_loss = aux_loss + (args.vicreg_weight * dg_scale) * per_body_vicreg_loss(
                             zf, train_cls, len(train_index), std_target=0.45
                         )
-                    # Lightweight morphology-invariant future dynamic readout keeps z_free task-rich
+                    # Legacy v3.0 dynamic readout when not using unified_plan
                     if z_free_dyn_head is not None:
                         dyn_target = x["plan"][:, 0].float()
-                        loss = loss + 0.15 * (z_free_dyn_head(zf) - dyn_target).square().mean()
+                        aux_loss = aux_loss + 0.15 * (z_free_dyn_head(zf) - dyn_target).square().mean()
                     if args.align_free_weight > 0 and len(train_index) >= 2:
                         l_align, a_st = paired_alignment_loss(zf_canon, train_cls, gids, len(train_index))
-                        loss = loss + (args.align_free_weight * ramp) * l_align
+                        aux_loss = aux_loss + (args.align_free_weight * ramp * dg_scale) * l_align
                         if a_st["align_frac"] > 0:
                             v3_stats["cos"] = a_st["cross_cos"]
                     if adversary is not None:
-                        l_adv, adv_acc = adversary_loss(
-                            adversary, zf_canon, train_cls, dual_adv.value * ramp
-                        )
-                        loss = loss + args.adv_body_weight * l_adv
-                        update_dual_adversary(dual_adv, adv_acc, len(train_index), len(zf_canon))
-                        v3_stats["adv_acc"] = adv_acc
-                        v3_stats["dual"] = dual_adv.value
+                        if unified_plan and opt_adv is not None:
+                            # Separate adversary optimizer + bounded uniform-confusion KL (>= 0):
+                            # prevents adversary CE (~1.6) from dominating grad-clip & starving BC.
+                            opt_adv.zero_grad(set_to_none=True)
+                            adv_logits_det = adversary(zf_canon.detach())
+                            l_adv_probe = torch.nn.functional.cross_entropy(adv_logits_det, train_cls)
+                            l_adv_probe.backward()
+                            nn.utils.clip_grad_norm_(adversary.parameters(), 1.0)
+                            opt_adv.step()
+                            with torch.no_grad():
+                                adv_acc = float((adv_logits_det.argmax(dim=-1) == train_cls).float().mean().item())
+                            update_dual_adversary(dual_adv, adv_acc, len(train_index), len(zf_canon))
+                            if dual_adv.value * ramp > 0.0:
+                                for p in adversary.parameters():
+                                    p.requires_grad_(False)
+                                log_p = torch.nn.functional.log_softmax(adversary(zf_canon), dim=-1)
+                                kl_unif = (-log_p.mean(dim=-1) - math.log(len(train_index))).mean()
+                                for p in adversary.parameters():
+                                    p.requires_grad_(True)
+                                aux_loss = aux_loss + (args.adv_body_weight * dual_adv.value * ramp * dg_scale) * kl_unif
+                            v3_stats["adv_acc"] = adv_acc
+                            v3_stats["dual"] = dual_adv.value
+                        else:
+                            l_adv, adv_acc = adversary_loss(
+                                adversary, zf_canon, train_cls, dual_adv.value * ramp
+                            )
+                            aux_loss = aux_loss + args.adv_body_weight * l_adv
+                            update_dual_adversary(dual_adv, adv_acc, len(train_index), len(zf_canon))
+                            v3_stats["adv_acc"] = adv_acc
+                            v3_stats["dual"] = dual_adv.value
                     with torch.no_grad():
+                        v3_stats["bc"] = float(loss.item())
+                        v3_stats["aux"] = float(aux_loss.item())
                         b_stds = [zf[train_cls == bi].std(dim=0).mean() for bi in range(len(train_index)) if (train_cls == bi).sum() > 2]
                         v3_stats["std"] = float(torch.stack(b_stds).mean().item()) if b_stds else 0.0
+                    loss = loss + aux_loss
                 return loss
 
         extra_v3_params = []
-        if adversary is not None:
+        if adversary is not None and not unified_plan:
             extra_v3_params.extend(adversary.parameters())
         if z_free_dyn_head is not None:
             extra_v3_params.extend(z_free_dyn_head.parameters())
@@ -1341,6 +1490,7 @@ def main() -> int:
                     if free_dim > 0:
                         fut_ev = x.pop("future_idx")
                         x.pop("probe_id"), x.pop("phase"), x.pop("flip")
+                        x.pop("is_teacher"), x.pop("z_norm")
                         pf_ev = lookup_plan_free(i, fut_ev, None)
                         extra["plan_free"] = pf_ev * x["plan_mask"][..., None].to(pf_ev.dtype)
                     if e_all is not None:
@@ -1362,7 +1512,11 @@ def main() -> int:
                         extra["phys"] = phys_ev
                     with amp_ctx():
                         pred = model(table.take(which), **x, **extra)[1]
-                    if use_imp and dec_mode != "radian":
+                    if use_imp and dec_mode == "effort":
+                        u_cmd = pred.float().clamp(-3.5, 3.5)
+                        g_safe = gain_table[which].clamp_min(1e-6)
+                        targets = torch.where(controlled[which], (u_cmd - off) / g_safe, 0.0)
+                    elif use_imp and dec_mode != "radian":
                         # Exact analytic PD target inversion (same as DriveLoads.targets_from_torque)
                         u_cmd = (pred.float() * inv_teff_table[which]).clamp(-3.0, 3.0)
                         g_safe = gain_table[which].clamp_min(1e-6)

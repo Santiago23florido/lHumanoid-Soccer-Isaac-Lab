@@ -102,6 +102,7 @@ for body in $bodies; do
       pact_flags=(--pact-model "$model" --pact-body "$body" --pact-v3-generator "$v3_gen")
       [ "$teacher_symmetrised" = 1 ] && pact_flags+=(--pact-symmetrize)
       [ "$zero_free" = 1 ] && pact_flags+=(--pact-v3-zero-free)
+      [ "$zero_free" = 2 ] && pact_flags+=(--pact-v3-zero-perp)
       while read -r cname vx vy wz; do
         svx=$("$python" -c "print($vx * $teacher_speed_scale)")
         svy=$("$python" -c "print($vy * $teacher_speed_scale)")
@@ -129,7 +130,13 @@ for body in $bodies; do
       [ "$teacher_symmetrised" = 1 ] && export ZS_SYMMETRIZE=1
       export ZS_PACT_MODEL="$model"
       export ZS_PACT_V3_GENERATOR="$v3_gen"
-      export ZS_PACT_V3_ZERO_FREE="$zero_free"
+      if [ "$zero_free" = 2 ]; then
+        export ZS_PACT_V3_ZERO_FREE=0
+        export ZS_PACT_V3_ZERO_PERP=1
+      else
+        export ZS_PACT_V3_ZERO_FREE="$zero_free"
+        export ZS_PACT_V3_ZERO_PERP=0
+      fi
       ZS_REFERENCE=autonomous ZS_ESTIMATOR=kinematic ZS_TASK_ID="$teacher_play_task" \
         ZS_TASK="$zs_task" ZS_GENERATOR="$zs_gen" \
         ZS_COMMANDS="$zs_cmds" ZS_TEACHER_ROLLOUT=play ZS_ENCODER_TAG="${teacher}_${body}" \

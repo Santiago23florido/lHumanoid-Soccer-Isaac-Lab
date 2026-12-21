@@ -120,11 +120,12 @@ def evaluate_v3_flow(
     free_bits: float,
     seed: int = 0,
     n_eval: int = 2048,
+    mode: str = "hybrid",
 ) -> dict[str, float]:
-    """Measure held-out Flow Matching velocity loss and rollout MSE on ``z_phys`` & ``z_free``."""
+    """Measure held-out Flow Matching velocity loss and rollout MSE."""
     generator.eval()
     if len(val_steps) == 0:
-        return {"val_loss": 0.0, "mse_phys": 0.0, "mse_free": 0.0}
+        return {"val_loss": 0.0, "mse_phys": 0.0, "mse_free": 0.0, "cos_free": 0.0}
     rng = torch.Generator(device=val_steps.device).manual_seed(seed)
     idx = val_steps[torch.randperm(len(val_steps), generator=rng, device=val_steps.device)[: min(n_eval, len(val_steps))]]
     win = windows(generator, streams, idx, sigma)
@@ -132,24 +133,41 @@ def evaluate_v3_flow(
     cmd = streams.command[idx]
     losses = contract_loss(generator, win, cmd, fut, free_bits)
 
-    # Sample one future per validation window and compare raw z_phys and z_free
     sub = min(512, len(idx))
     noise = torch.randn(sub, generator.noise_size, generator=rng, device=val_steps.device)
     pred_norm = generator.sample(win[:sub], cmd[:sub], noise)
     pred_raw = generator.skill_norm.inverse(pred_norm)
     true_raw = generator.skill_norm.inverse(fut[:sub])
-    mse_phys = float((pred_raw[..., :SKILL] - true_raw[..., :SKILL]).square().mean().item())
-    mse_free = float((pred_raw[..., SKILL:] - true_raw[..., SKILL:]).square().mean().item())
-    cos_free = float(
-        torch.nn.functional.cosine_similarity(
-            pred_raw[..., SKILL:].reshape(-1, pred_raw.shape[-1] - SKILL),
-            true_raw[..., SKILL:].reshape(-1, true_raw.shape[-1] - SKILL),
-            dim=-1,
-            eps=1e-6,
+    if mode == "pure_latent":
+        mse_phys = 0.0
+        mse_free = float((pred_raw - true_raw).square().mean().item())
+        cos_free = float(
+            torch.nn.functional.cosine_similarity(
+                pred_raw.reshape(-1, pred_raw.shape[-1]),
+                true_raw.reshape(-1, true_raw.shape[-1]),
+                dim=-1,
+                eps=1e-6,
+            )
+            .mean()
+            .item()
         )
-        .mean()
-        .item()
-    )
+    elif mode == "phys27":
+        mse_phys = float((pred_raw - true_raw).square().mean().item())
+        mse_free = 0.0
+        cos_free = 0.0
+    else:
+        mse_phys = float((pred_raw[..., :SKILL] - true_raw[..., :SKILL]).square().mean().item())
+        mse_free = float((pred_raw[..., SKILL:] - true_raw[..., SKILL:]).square().mean().item())
+        cos_free = float(
+            torch.nn.functional.cosine_similarity(
+                pred_raw[..., SKILL:].reshape(-1, pred_raw.shape[-1] - SKILL),
+                true_raw[..., SKILL:].reshape(-1, true_raw.shape[-1] - SKILL),
+                dim=-1,
+                eps=1e-6,
+            )
+            .mean()
+            .item()
+        )
     return {
         "val_loss": float(losses["total"].item()),
         "mse_phys": mse_phys,
@@ -161,7 +179,17 @@ def evaluate_v3_flow(
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--name", required=True, help="Skill name (e.g. sidestep, backward, walk, jog).")
-    ap.add_argument("--pact-model", type=Path, required=True, help="Frozen PACT v3 checkpoint (.pt).")
+    ap.add_argument(
+        "--pact-model",
+        type=Path,
+        default=None,
+        help="Frozen PACT v3 checkpoint (.pt); omit with --phys-only for 27D-only FM control.",
+    )
+    ap.add_argument(
+        "--phys-only",
+        action="store_true",
+        help="Train pure 27D z_phys Flow Matching control (no learned latent).",
+    )
     ap.add_argument(
         "--data",
         type=Path,
@@ -193,26 +221,37 @@ def main() -> int:
 
     t0 = time.time()
     include_mirror = not args.no_mirror
+    pact_path = None
+    if not args.phys_only:
+        if args.pact_model is None:
+            raise SystemExit("--pact-model is required unless --phys-only is set")
+        pact_path = args.pact_model if args.pact_model.is_absolute() else (REPO_ROOT / args.pact_model)
+        ck_peek = torch.load(pact_path, map_location="cpu", weights_only=False)
+        mode = "pure_latent" if ck_peek.get("dims", {}).get("unified_plan", False) else "hybrid"
+    else:
+        mode = "phys27"
+
     encoded = []
     for p in args.data:
         path = p if p.is_absolute() else (REPO_ROOT / p)
         enc = encode_expert_capture(
             path,
-            args.pact_model if args.pact_model.is_absolute() else (REPO_ROOT / args.pact_model),
+            pact_path,
             REPO_ROOT,
             body=args.body,
             device=args.device,
             include_mirror=include_mirror,
+            mode=mode,
         )
         encoded.append(enc)
         print(
-            f"[encode] {path.name}: Z shape={enc['skill_state'].shape} "
+            f"[encode] {path.name}: mode={mode} Z shape={enc['skill_state'].shape} "
             f"(mirror={include_mirror})",
             flush=True,
         )
 
     skill_dim = int(encoded[0]["skill_state"].shape[-1])
-    free_dim = skill_dim - SKILL
+    free_dim = skill_dim if mode == "pure_latent" else (0 if mode == "phys27" else skill_dim - SKILL)
     streams, dt_star, first_envs = build_streams(encoded)
     streams = streams.to(args.device)
 
@@ -240,7 +279,7 @@ def main() -> int:
         kind="flow",
         flow_steps=args.flow_steps,
         flow_hidden=args.flow_hidden,
-        warp_loads=True,
+        warp_loads=(mode != "pure_latent"),
         memory=args.memory,
         channels=args.channels,
     )
@@ -255,18 +294,25 @@ def main() -> int:
     train_steps = planned[~held_out[planned]]
     val_steps = planned[held_out[planned]]
     print(
-        f"[streams] skill_dim={skill_dim} (27 + {free_dim}) dt*={dt_star:.4f} "
+        f"[streams] mode={mode} skill_dim={skill_dim} free_dim={free_dim} dt*={dt_star:.4f} "
         f"train={len(train_steps)} val={len(val_steps)}",
         flush=True,
     )
 
     sigma = torch.empty(skill_dim, device=args.device, dtype=torch.float32)
-    sigma[:SKILL] = args.phys_noise
-    sigma[SKILL:] = args.free_noise
+    if mode == "pure_latent":
+        sigma[:] = args.free_noise
+    elif mode == "phys27":
+        sigma[:] = args.phys_noise
+    else:
+        sigma[:SKILL] = args.phys_noise
+        sigma[SKILL:] = args.free_noise
 
     generator = new_generator(streams, train_steps, config, clock)
     history = train_generator(streams, train_steps, generator, sigma, config)
-    val_metrics = evaluate_v3_flow(generator, streams, val_steps, sigma, config.free_bits, args.seed)
+    val_metrics = evaluate_v3_flow(
+        generator, streams, val_steps, sigma, config.free_bits, args.seed, mode=mode
+    )
     elapsed = time.time() - t0
 
     out_path = args.out if args.out.is_absolute() else (REPO_ROOT / args.out)
@@ -278,13 +324,15 @@ def main() -> int:
         free_dim=free_dim,
         source_body=args.body,
         task_name=args.name,
-        pact_checkpoint=str(args.pact_model),
+        pact_checkpoint=str(args.pact_model or ""),
         sigma=sigma,
+        mode=mode,
     )
     summary = {
         "name": args.name,
+        "mode": mode,
         "source_body": args.body,
-        "pact_model": str(args.pact_model),
+        "pact_model": str(args.pact_model or ""),
         "data": [str(p) for p in args.data],
         "skill_dim": skill_dim,
         "free_dim": free_dim,

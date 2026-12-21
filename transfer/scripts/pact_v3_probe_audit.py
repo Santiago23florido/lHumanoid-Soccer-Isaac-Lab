@@ -225,7 +225,7 @@ def main() -> int:
         dagger_stride=args.stride,
         min_duty=0.55,
         labels="",
-        no_impedance_anchor=True,
+        no_impedance_anchor=(not dims.impedance_anchor),
     )
     bodies = [BodyData(name, bd_args, registry, device=device) for name in names]
     table = stack_bodies([b.descriptor for b in bodies], [b.contacts for b in bodies]).to(device)
@@ -343,9 +343,139 @@ def main() -> int:
     p_sv = (svals ** 2) / max(float(np.sum(svals ** 2)), 1e-12)
     eff_rank = float(math.exp(-float(np.sum(p_sv * np.log(p_sv + 1e-12)))))
 
+    # 5. Unified latent readout + Causal Decoder Sensitivity audit
+    z_mean = np.asarray(ck["z_mean"], dtype=np.float32)
+    z_std = np.asarray(ck["z_std"], dtype=np.float32)
+    unified_diag: dict = {}
+    if dims.unified_plan:
+        z_phys_true_all = np.concatenate([(b.z[b.evaluate] - z_mean) / z_std for b in bodies], axis=0)
+        z_t = torch.as_tensor(Z_pool, dtype=torch.float32, device=device)
+        zp_t = torch.as_tensor(z_phys_true_all, dtype=torch.float32, device=device)
+        with torch.no_grad():
+            zp_hat = model.decode_phys(z_t).cpu().numpy()
+            z_lifted = model.lift_phys(zp_t).cpu().numpy()
+        w_phys_r2 = r2_score(z_phys_true_all, zp_hat)
+        lift_cos = float(
+            np.mean(
+                np.sum(Z_pool * z_lifted, axis=1)
+                / (np.linalg.norm(Z_pool, axis=1) * np.linalg.norm(z_lifted, axis=1) + 1e-8)
+            )
+        )
+        # Orthogonal projector onto W_phys row space to ablate z_perp cleanly
+        w_p = model.phys_readout.weight.detach().float()
+        proj_phys = (torch.linalg.pinv(w_p) @ w_p).to(device)
+        unified_diag = {
+            "w_phys_r2": round(w_phys_r2, 4),
+            "lift_cosine": round(lift_cos, 4),
+            "causal_sensitivity_rmse_rad": {},
+        }
+        e_all, d_all = model.embodiment(table)
+        steps_max = max(b.view for b in bodies)
+        for bi, (name, b) in enumerate(zip(names, bodies)):
+            ev_idx = np.nonzero(b.evaluate)[0]
+            if len(ev_idx) > 4096:
+                ev_idx = ev_idx[:: max(1, len(ev_idx) // 4096)][:4096]
+            n_ev, j_ev, v_ev = len(ev_idx), b.joint_obs.shape[1], b.view
+            obs_ev = np.zeros((n_ev, count, dims.history, 3), dtype=np.float32)
+            obs_ev[:, :j_ev] = b.joint_obs[ev_idx].astype(np.float32)
+            imu_ev = b.imu[ev_idx].astype(np.float32)
+            anc_ev = (b.anchor_in[ev_idx].astype(np.float32) - a_mean) / a_std
+            plan_ev = np.zeros((n_ev, steps_max, 27), dtype=np.float32)
+            plan_ev[:, :v_ev] = (b.plan[ev_idx].astype(np.float32) - z_mean) / z_std
+            rel_ev = np.zeros((n_ev, steps_max, 27), dtype=np.float32)
+            rel_ev[:, :v_ev] = b.relative[ev_idx].astype(np.float32) / z_std
+            path_ev = np.zeros((n_ev, steps_max, 3), dtype=np.float32)
+            path_ev[:, :v_ev] = b.path[ev_idx].astype(np.float32)
+            times_ev = np.zeros((n_ev, steps_max), dtype=np.float32)
+            times_ev[:, :v_ev] = b.times
+            mask_ev = np.zeros((n_ev, steps_max), dtype=bool)
+            mask_ev[:, :v_ev] = True
+            fut_ev = np.zeros((n_ev, steps_max), dtype=np.int64)
+            fut_ev[:, :v_ev] = b.future_idx[ev_idx]
+            zf_body = torch.as_tensor(z_all[name], dtype=torch.float32, device=device)
+            pf_real = zf_body[torch.as_tensor(fut_ev, device=device)]
+            pf_real = pf_real * torch.as_tensor(mask_ev, device=device)[..., None].float()
+
+            w_i = torch.full((n_ev,), bi, dtype=torch.long, device=device)
+            extra_base: dict = {"emb_cached": (e_all[w_i], d_all[w_i])}
+            off_ev = np.zeros((n_ev, count), dtype=np.float32)
+            off_ev[:, :j_ev] = b.drive_offset[ev_idx]
+            gain_ev = np.zeros((1, count), dtype=np.float32)
+            gain_ev[0, :j_ev] = b.drive_gain
+            if dims.impedance_anchor:
+                tg = np.zeros((n_ev, count), dtype=np.float32)
+                tg[:, :j_ev] = b.tau_g[ev_idx].astype(np.float32)
+                je = np.zeros((n_ev, count, 12), dtype=np.float32)
+                je[:, :j_ev] = b.j_eff[ev_idx].astype(np.float32)
+                jp = np.zeros((n_ev, count, 12), dtype=np.float32)
+                jp[:, :j_ev] = b.j_pinv[ev_idx].astype(np.float32)
+                ke = np.zeros((1, count), dtype=np.float32)
+                ke[0, :j_ev] = b.k_eff
+                te = np.ones((1, count), dtype=np.float32)
+                te[0, :j_ev] = b.tau_eff_dimless
+                phys_ev = {
+                    "tau_g": torch.as_tensor(tg, device=device),
+                    "j_eff": torch.as_tensor(je, device=device),
+                    "j_pinv": torch.as_tensor(jp, device=device),
+                    "w_t": torch.as_tensor(b.w_t[ev_idx].astype(np.float32), device=device),
+                    "k_eff": torch.as_tensor(ke, device=device).expand(n_ev, -1),
+                    "tau_eff_dimless": torch.as_tensor(te, device=device).expand(n_ev, -1),
+                    "alpha_dt": torch.full((n_ev,), b.alpha_dt, device=device),
+                }
+                if dims.decoupled_anchor == "radian":
+                    phys_ev["drive_gain"] = torch.as_tensor(gain_ev, device=device).expand(n_ev, -1)
+                    phys_ev["drive_offset"] = torch.as_tensor(off_ev, device=device)
+                extra_base["phys"] = phys_ev
+
+            obs_t = torch.as_tensor(obs_ev, device=device)
+            imu_t = torch.as_tensor(imu_ev, device=device)
+            anc_t = torch.as_tensor(anc_ev, device=device)
+            pln_t = torch.as_tensor(plan_ev, device=device)
+            rel_t = torch.as_tensor(rel_ev, device=device)
+            tim_t = torch.as_tensor(times_ev, device=device)
+            pth_t = torch.as_tensor(path_ev, device=device)
+            msk_t = torch.as_tensor(mask_ev, device=device)
+            off_t = torch.as_tensor(off_ev, device=device)
+            gain_t = torch.as_tensor(gain_ev, device=device).expand(n_ev, -1)
+            ctrl_m = b.controlled
+            truth = b.label[ev_idx][:, ctrl_m]
+
+            def eval_with(pf_in: torch.Tensor | None) -> float:
+                with torch.no_grad():
+                    ex = dict(extra_base)
+                    if pf_in is not None:
+                        ex["plan_free"] = pf_in
+                    pred = model(
+                        table.take(w_i), obs_t, imu_t, anc_t, pln_t, rel_t, tim_t, pth_t, msk_t, **ex
+                    )[1]
+                    if dims.impedance_anchor and dims.decoupled_anchor == "effort":
+                        u_c = pred.float().clamp(-3.5, 3.5)
+                        q_p = torch.where(gain_t > 0, (u_c - off_t) / gain_t.clamp_min(1e-6), 0.0)
+                    elif dims.impedance_anchor and dims.decoupled_anchor != "radian":
+                        te_t = extra_base["phys"]["tau_eff_dimless"]
+                        u_c = (pred.float() / te_t.clamp_min(1e-6)).clamp(-3.0, 3.0)
+                        q_p = torch.where(gain_t > 0, (u_c - off_t) / gain_t.clamp_min(1e-6), 0.0)
+                    else:
+                        q_p = pred.float()
+                    q_np = q_p[:, :j_ev].cpu().numpy()[:, ctrl_m]
+                    return float(np.sqrt(np.mean((q_np - truth) ** 2)))
+
+            rng_s = torch.Generator(device=device).manual_seed(args.seed + bi)
+            pf_zero_perp = pf_real @ proj_phys.T
+            pf_zero = torch.zeros_like(pf_real)
+            pf_rand = torch.tanh(torch.randn(pf_real.shape, generator=rng_s, device=device)) * msk_t[..., None].float()
+            unified_diag["causal_sensitivity_rmse_rad"][name] = {
+                "real_z_future": round(eval_with(pf_real), 5),
+                "lift_z_phys": round(eval_with(None), 5),
+                "zero_z_perp": round(eval_with(pf_zero_perp), 5),
+                "zero_all": round(eval_with(pf_zero), 5),
+                "rand_all": round(eval_with(pf_rand), 5),
+            }
+
     report = {
         "model": str(ck_path),
         "free_plan_dim": int(dims.free_plan_dim),
+        "unified_plan": bool(dims.unified_plan),
         "bodies": names,
         "chance_body_acc": round(1.0 / len(names), 4),
         "body_leakage": {
@@ -367,6 +497,7 @@ def main() -> int:
             "z2_equivariance_mae": {k: round(v, 4) for k, v in equiv_err.items()},
             "mean_z2_equivariance_mae": round(float(np.mean(list(equiv_err.values()))), 4),
         },
+        **({"unified_diagnostics": unified_diag} if unified_diag else {}),
     }
 
     out_path = args.output if args.output.is_absolute() else (REPO / args.output)
@@ -388,6 +519,13 @@ def main() -> int:
         f"eff_rank={eff_rank:.2f} | Z2_MAE={report['geometry']['mean_z2_equivariance_mae']:.4f}"
     )
     print("  Task/Null R^2 :", probe_r2)
+    if unified_diag:
+        print(
+            f"  Unified Z     : W_phys R^2={unified_diag['w_phys_r2']:.4f} | "
+            f"lift_cos={unified_diag['lift_cosine']:.4f}"
+        )
+        for bname, sens in unified_diag["causal_sensitivity_rmse_rad"].items():
+            print(f"    causal {bname:7s}: {sens}")
     print(f"  Written       : {out_path}")
     return 0
 

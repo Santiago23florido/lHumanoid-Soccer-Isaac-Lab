@@ -91,6 +91,20 @@ class PactPolicy(nn.Module):
         self.embodiment = EmbodimentEncoder(dims)
         self.state = StateEncoder(dims)
         self.decoder = JointDecoder(dims)
+        if dims.unified_plan:
+            if dims.free_plan_dim <= 0:
+                raise ValueError("unified_plan=True requires dims.free_plan_dim > 0")
+            # Linear physical grounding readout W_phys(z_skill) -> normalized z_phys (27D)
+            self.phys_readout = nn.Linear(dims.free_plan_dim, SKILL)
+            # Learned lift from normalized z_phys (27D) into the aligned skill manifold Z
+            lift_w = max(128, dims.width // 2)
+            self.phys_lift = nn.Sequential(
+                nn.Linear(SKILL, lift_w),
+                nn.LayerNorm(lift_w),
+                nn.GELU(),
+                nn.Linear(lift_w, dims.free_plan_dim),
+                nn.Tanh(),
+            )
         if dims.impedance_anchor:
             w, op_w = dims.width, dims.op_width
             # Decoupled mode detaches tau_anchor before the residual decoder; keeping dropout
@@ -141,6 +155,18 @@ class PactPolicy(nn.Module):
                 torch.full((12,), 1.0, dtype=torch.float32),
                 persistent=False,
             )
+
+    def decode_phys(self, z_free: torch.Tensor) -> torch.Tensor:
+        """Linearly project unified skill latent ``z_free (..., D)`` to normalized ``z_phys (..., 27)``."""
+        if not self.dims.unified_plan:
+            raise ValueError("decode_phys requires dims.unified_plan=True")
+        return self.phys_readout(z_free)
+
+    def lift_phys(self, z_phys_norm: torch.Tensor) -> torch.Tensor:
+        """Lift normalized ``z_phys (..., 27)`` into the unified aligned skill latent ``Z``."""
+        if not self.dims.unified_plan:
+            raise ValueError("lift_phys requires dims.unified_plan=True")
+        return self.phys_lift(z_phys_norm)
 
     def encode_z_free(
         self,
@@ -222,18 +248,30 @@ class PactPolicy(nn.Module):
         plan_c = torch.cat([value_c, delta_c], dim=-1)
         plan_k = torch.cat([value_k, delta_k], dim=-1)
         plan_f = None
+        pf_val = None
         if self.dims.free_plan_dim > 0:
             z_free_now = out["z_free"]
-            if plan_free is None:
-                pf_val = plan.new_zeros(plan.shape[0], plan.shape[1], self.dims.free_plan_dim)
-                pf_rel = pf_val
-            else:
-                pf_val = plan_free
+            if self.dims.unified_plan:
+                if plan_free is None:
+                    pf_val = self.phys_lift(plan) * plan_mask[..., None].to(plan.dtype)
+                else:
+                    pf_val = plan_free * plan_mask[..., None].to(plan_free.dtype)
                 pf_rel = (
                     plan_free_relative
                     if plan_free_relative is not None
-                    else plan_free - z_free_now[:, None, :]
+                    else (pf_val - z_free_now[:, None, :]) * plan_mask[..., None].to(pf_val.dtype)
                 )
+            else:
+                if plan_free is None:
+                    pf_val = plan.new_zeros(plan.shape[0], plan.shape[1], self.dims.free_plan_dim)
+                    pf_rel = pf_val
+                else:
+                    pf_val = plan_free
+                    pf_rel = (
+                        plan_free_relative
+                        if plan_free_relative is not None
+                        else plan_free - z_free_now[:, None, :]
+                    )
             plan_f = torch.cat([pf_val, pf_rel], dim=-1)
 
         if not self.dims.impedance_anchor:
@@ -249,7 +287,11 @@ class PactPolicy(nn.Module):
                 plan_mask=plan_mask,
                 plan_free=plan_f,
             )
-            aux_plain = {"z_free": out["z_free"]} if self.dims.free_plan_dim > 0 else {}
+            aux_plain: dict[str, torch.Tensor] = {}
+            if self.dims.free_plan_dim > 0:
+                aux_plain["z_free"] = out["z_free"]
+                if self.dims.unified_plan:
+                    aux_plain["z_phys_hat"] = self.phys_readout(out["z_free"])
             return (learned, targets, aux_plain) if return_aux else (learned, targets)
 
         if phys is None:
@@ -264,7 +306,14 @@ class PactPolicy(nn.Module):
 
         # 1. Morphology-blind Operational-Space Impedance Anchor (12D force + 12D motion)
         st_dyn = anchor_in.index_select(1, self.dyn_idx)
-        sf = torch.cat([plan_relative, plan_path, plan_time[..., None]], dim=-1)
+        if self.dims.unified_plan:
+            assert pf_val is not None
+            op_plan_rel = (
+                self.phys_readout(pf_val) - self.phys_readout(out["z_free"])[:, None, :]
+            ).detach() * plan_mask[..., None].to(pf_val.dtype)
+            sf = torch.cat([op_plan_rel, plan_path, plan_time[..., None]], dim=-1)
+        else:
+            sf = torch.cat([plan_relative, plan_path, plan_time[..., None]], dim=-1)
         h_op = self.op_step_enc(sf)
         logits = self.op_step_attn(h_op).masked_fill(~plan_mask[..., None], -1e4)
         pooled = torch.einsum("bhk,bhw->bkw", torch.softmax(logits, dim=1), h_op).reshape(
@@ -308,7 +357,7 @@ class PactPolicy(nn.Module):
             ) * bodies.mask
 
         # 2. Residual joint decoder
-        if self.dims.decoupled_anchor in ("radian", "mgl"):
+        if self.dims.decoupled_anchor in ("radian", "mgl", "effort"):
             # Stop-gradient decouples the morphology-blind ZMP prior from the body-specific residual:
             # op_head is trained purely by bc_anc while the residual sees the exact deterministic
             # prior (tau_prior, u_anc) it refines and learns clean seen-body precision.
@@ -331,6 +380,23 @@ class PactPolicy(nn.Module):
                 bot_mix=False,
                 plan_free=plan_f,
             )
+            if self.dims.decoupled_anchor == "effort":
+                # Dimensionless actuator-effort residual (tau / tau_eff): O(1) across both
+                # compliant-ankle robots (H1 kp=20) and stiff robots (NAO gain~20).
+                u_out = (u_anc + delta_raw) * bodies.mask
+                if return_aux:
+                    aux = {
+                        "tau_anchor": tau_anchor,
+                        "u_anc": u_anc,
+                        "delta_u": delta_raw * bodies.mask,
+                        "op_out": op_out,
+                    }
+                    if self.dims.free_plan_dim > 0:
+                        aux["z_free"] = out["z_free"]
+                        if self.dims.unified_plan:
+                            aux["z_phys_hat"] = self.phys_readout(out["z_free"])
+                    return learned, u_out, aux
+                return learned, u_out
             if self.dims.decoupled_anchor == "radian":
                 drive_gain = phys["drive_gain"]
                 drive_offset = phys["drive_offset"]
@@ -347,6 +413,8 @@ class PactPolicy(nn.Module):
                     }
                     if self.dims.free_plan_dim > 0:
                         aux["z_free"] = out["z_free"]
+                        if self.dims.unified_plan:
+                            aux["z_phys_hat"] = self.phys_readout(out["z_free"])
                     return learned, q_out, aux
                 return learned, q_out
             # decoupled_anchor == "mgl": dimensionally invariant residual in m g L units
@@ -359,6 +427,8 @@ class PactPolicy(nn.Module):
                 }
                 if self.dims.free_plan_dim > 0:
                     aux["z_free"] = out["z_free"]
+                    if self.dims.unified_plan:
+                        aux["z_phys_hat"] = self.phys_readout(out["z_free"])
                 return learned, total_tau, aux
             return learned, total_tau
         if self.dims.decoupled_anchor:

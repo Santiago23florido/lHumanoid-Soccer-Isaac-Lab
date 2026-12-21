@@ -687,7 +687,13 @@ def main() -> int:
         "--adv-body-weight",
         type=float,
         default=None,
-        help="Weight of body-invariance adversary loss on z_free (default: 0.005 unified / 0.25 hybrid)",
+        help="Weight of body-invariance adversary loss on z_free (default: 0.015 balanced / 0.25 legacy)",
+    )
+    parser.add_argument(
+        "--dyn-free-weight",
+        type=float,
+        default=None,
+        help="Weight of z_free -> z_phys(t+1) dynamic richness readout (default: 0.02 balanced / 0.15 legacy)",
     )
     parser.add_argument(
         "--free-plan-noise",
@@ -738,12 +744,15 @@ def main() -> int:
             args.decoupled_anchor = init.get("dims", {}).get("decoupled_anchor", "")
         args.free_plan_dim = int(init.get("dims", {}).get("free_plan_dim", 0))
         args.unified_plan = bool(init.get("dims", {}).get("unified_plan", False))
+    balanced_v3 = bool(args.unified_plan or args.decoupled_anchor == "effort")
     if args.align_free_weight is None:
-        args.align_free_weight = 0.03 if args.unified_plan else 0.25
+        args.align_free_weight = 0.03 if balanced_v3 else 0.25
     if args.vicreg_weight is None:
-        args.vicreg_weight = 0.05 if args.unified_plan else 1.0
+        args.vicreg_weight = 0.05 if balanced_v3 else 1.0
     if args.adv_body_weight is None:
-        args.adv_body_weight = 0.005 if args.unified_plan else 0.25
+        args.adv_body_weight = 0.015 if balanced_v3 else 0.25
+    if args.dyn_free_weight is None:
+        args.dyn_free_weight = 0.02 if balanced_v3 else 0.15
     arms = args.arms.split(",")
     registry = json.loads((REPO / "transfer/bodies/bodies.json").read_text("utf-8"))
     names = [b for b in args.bodies.split(",") if b]
@@ -1132,7 +1141,7 @@ def main() -> int:
                 z_free_dyn_head = nn.Linear(free_dim, SKILL).to(device)
             if args.adv_body_weight > 0 and len(train_index) >= 2 and not args.adapt:
                 adversary = BodyAdversary(free_dim, len(train_index)).to(device)
-                if unified_plan:
+                if balanced_v3:
                     opt_adv = torch.optim.AdamW(adversary.parameters(), lr=1e-3, weight_decay=1e-4)
 
         def refresh_z_free_cache() -> None:
@@ -1207,12 +1216,9 @@ def main() -> int:
             if refresh_due:
                 refresh_z_free_cache()
             if step > 0 and (step % 2000 == 0 or step == args.steps - 1):
-                extra_s = (
-                    f" bc={v3_stats['bc']:.4f} aux={v3_stats['aux']:.4f} "
-                    f"phys={v3_stats['phys_mse']:.4f} lift={v3_stats['lift_mse']:.4f}"
-                    if unified_plan
-                    else ""
-                )
+                extra_s = f" bc={v3_stats['bc']:.4f} aux={v3_stats['aux']:.4f}"
+                if unified_plan:
+                    extra_s += f" phys={v3_stats['phys_mse']:.4f} lift={v3_stats['lift_mse']:.4f}"
                 print(
                     f"  [v3] z_free std={v3_stats['std']:.3f} cross_cos={v3_stats['cos']:.3f} "
                     f"adv_acc={v3_stats['adv_acc']:.3f} dual_lam={v3_stats['dual']:.3f}{extra_s}",
@@ -1392,7 +1398,7 @@ def main() -> int:
                     train_cls = cls_lookup[which]
                     gids = phase_group_ids(probe_all, phase_all, flipped=None)
                     ramp = min(1.0, float(v3_step[0]) / float(v3_warmup)) if init is None else 1.0
-                    dg_scale = 0.5 if (init is not None and unified_plan) else 1.0
+                    dg_scale = 0.35 if (init is not None and balanced_v3) else 1.0
                     aux_loss = zf.new_zeros(())
                     if unified_plan:
                         # Linear physical grounding readout W_phys(z_free) -> z_true_norm (27D)
@@ -1409,17 +1415,19 @@ def main() -> int:
                         aux_loss = aux_loss + (args.vicreg_weight * dg_scale) * per_body_vicreg_loss(
                             zf, train_cls, len(train_index), std_target=0.45
                         )
-                    # Legacy v3.0 dynamic readout when not using unified_plan
-                    if z_free_dyn_head is not None:
+                    # Dynamic richness readout keeps z_free task-informative without starving BC
+                    if z_free_dyn_head is not None and args.dyn_free_weight > 0:
                         dyn_target = x["plan"][:, 0].float()
-                        aux_loss = aux_loss + 0.15 * (z_free_dyn_head(zf) - dyn_target).square().mean()
+                        aux_loss = aux_loss + (args.dyn_free_weight * dg_scale) * (
+                            z_free_dyn_head(zf) - dyn_target
+                        ).square().mean()
                     if args.align_free_weight > 0 and len(train_index) >= 2:
                         l_align, a_st = paired_alignment_loss(zf_canon, train_cls, gids, len(train_index))
                         aux_loss = aux_loss + (args.align_free_weight * ramp * dg_scale) * l_align
                         if a_st["align_frac"] > 0:
                             v3_stats["cos"] = a_st["cross_cos"]
                     if adversary is not None:
-                        if unified_plan and opt_adv is not None:
+                        if opt_adv is not None:
                             # Separate adversary optimizer + bounded uniform-confusion KL (>= 0):
                             # prevents adversary CE (~1.6) from dominating grad-clip & starving BC.
                             opt_adv.zero_grad(set_to_none=True)
@@ -1458,7 +1466,7 @@ def main() -> int:
                 return loss
 
         extra_v3_params = []
-        if adversary is not None and not unified_plan:
+        if adversary is not None and opt_adv is None:
             extra_v3_params.extend(adversary.parameters())
         if z_free_dyn_head is not None:
             extra_v3_params.extend(z_free_dyn_head.parameters())

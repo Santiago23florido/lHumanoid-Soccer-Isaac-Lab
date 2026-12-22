@@ -292,7 +292,7 @@ class PactDriver:
             if self.impedance_anchor and self.decoupled_anchor == "effort":
                 d_gain, d_offset = self.drive.drive_gain_offset(q, qd, default_pos=self.q0)
                 active = d_gain > 0
-                u_cmd = out.clamp(-3.5, 3.5)
+                u_cmd = out.clamp(-30.0, 30.0)
                 out = torch.where(active, (u_cmd - d_offset) / d_gain.clamp_min(1e-6), torch.zeros_like(u_cmd))
             elif self.impedance_anchor and self.decoupled_anchor != "radian":
                 out = self.drive.targets_from_torque(q, qd, out, default_pos=self.q0)
@@ -419,7 +419,7 @@ class PactDriver:
             u_sym = 0.5 * (out_2[:n] + out_2[n:] @ self._m_drives.T)
             d_gain, d_offset = self.drive.drive_gain_offset(q, qd, default_pos=self.q0)
             active = d_gain > 0
-            u_cmd = u_sym.clamp(-3.5, 3.5)
+            u_cmd = u_sym.clamp(-30.0, 30.0)
             out = torch.where(active, (u_cmd - d_offset) / d_gain.clamp_min(1e-6), torch.zeros_like(u_cmd))
         elif self.impedance_anchor and self.decoupled_anchor != "radian":
             tau_sym = 0.5 * (out_2[:n] + out_2[n:] @ self._m_drives.T)

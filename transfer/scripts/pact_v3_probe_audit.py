@@ -449,7 +449,7 @@ def main() -> int:
                         table.take(w_i), obs_t, imu_t, anc_t, pln_t, rel_t, tim_t, pth_t, msk_t, **ex
                     )[1]
                     if dims.impedance_anchor and dims.decoupled_anchor == "effort":
-                        u_c = pred.float().clamp(-3.5, 3.5)
+                        u_c = pred.float().clamp(-30.0, 30.0)
                         q_p = torch.where(gain_t > 0, (u_c - off_t) / gain_t.clamp_min(1e-6), 0.0)
                     elif dims.impedance_anchor and dims.decoupled_anchor != "radian":
                         te_t = extra_base["phys"]["tau_eff_dimless"]

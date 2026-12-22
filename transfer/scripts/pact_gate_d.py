@@ -696,6 +696,12 @@ def main() -> int:
         help="Weight of z_free -> z_phys(t+1) dynamic richness readout (default: 0.02 balanced / 0.15 legacy)",
     )
     parser.add_argument(
+        "--z2-free-weight",
+        type=float,
+        default=0.0,
+        help="Weight of exact blur-free Z_2 sagittal equivariance loss ||z_free(Mx) - M_free z_free(x)||^2",
+    )
+    parser.add_argument(
         "--free-plan-noise",
         type=float,
         default=0.05,
@@ -844,6 +850,20 @@ def main() -> int:
         aw = np.where(b.leg_mask & (~pinned), jw, 0.0)
         jweight_table[i, :j] = torch.as_tensor(jw, dtype=torch.float32, device=device)
         anc_weight_table[i, :j] = torch.as_tensor(aw, dtype=torch.float32, device=device)
+    # Precompute sagittal mirror tensors per body on GPU for exact Z_2 equivariance loss
+    m_joints_t = torch.zeros(len(bodies), count, count, device=device)
+    m_offset_t = torch.zeros(len(bodies), count, device=device)
+    m_drives_t = torch.zeros(len(bodies), count, count, device=device)
+    m_imu_t = torch.zeros(len(bodies), 6, 6, device=device)
+    m_z_t = torch.zeros(len(bodies), SKILL, SKILL, device=device)
+    for i, b in enumerate(bodies):
+        j = len(b.controlled)
+        m_joints_t[i, :j, :j] = as_t(b.mirror.joints)
+        m_offset_t[i, :j] = as_t(b.mirror.offset)
+        m_drives_t[i, :j, :j] = as_t(b.mirror.drives)
+        m_imu_t[i] = as_t(b.mirror.imu_matrix)
+        m_z_t[i] = as_t(b.mirror.z)
+    a_mean_t, a_std_t = as_t(a_mean), as_t(a_std)
     arm_table = controlled & (~leg_table)
 
     def batch(
@@ -1359,13 +1379,16 @@ def main() -> int:
                         anc_w = 0.1 if args.adapt else 0.5
                         loss = bc + anc_w * bc_anc + 1e-4 * reg_delta + 2e-4 * reg_op
                         if dec_mode == "effort":
-                            # Dimensionless unsaturated effort fidelity (prevents tanh saturation
-                            # on stiff NAO joints without penalising soft H1 ankles).
-                            u_mse = (
-                                ((out_pred.clamp(-4.0, 4.0) - u_taught.clamp(-4.0, 4.0)).square() * moved).sum(1)
+                            # Exact unclamped radian fidelity via analytic PD inversion: preserves
+                            # crisp gradient on stiff NAO ankles (|u_taught| up to 26) without
+                            # penalising soft H1 ankles in reg_delta (which stays dimensionless delta_u^2).
+                            g_eff = gain_table[which].clamp_min(1e-6)
+                            q_pred_eff = torch.where(moved, (out_pred - offset) / g_eff, label)
+                            rad_mse = (
+                                ((q_pred_eff - label).square() * moved).sum(1)
                                 / moved.sum(1).clamp_min(1)
                             ).mean()
-                            loss = loss + 0.002 * u_mse
+                            loss = loss + 0.005 * rad_mse
                         elif dec_mode == "radian":
                             # Preserve direct radian gradient on high-stiffness joints (e.g. NAO ankles)
                             # where |u| > 2.5 saturates tanh(u) in bc.
@@ -1426,6 +1449,38 @@ def main() -> int:
                         aux_loss = aux_loss + (args.align_free_weight * ramp * dg_scale) * l_align
                         if a_st["align_frac"] > 0:
                             v3_stats["cos"] = a_st["cross_cos"]
+                    if args.z2_free_weight > 0 and args.mirror:
+                        # Exact blur-free Z_2 sagittal equivariance on a 64-sample mirrored slice:
+                        # enforces z_free(M x) == M_free * z_free(x) without coarse phase-bin blurring.
+                        sub_n = min(64, len(zf))
+                        sub_idx = torch.randperm(len(zf), device=device)[:sub_n]
+                        w_sub = which[sub_idx]
+                        jo_sub = x["joint_obs"][sub_idx]  # (S, J, H, 3)
+                        mj = m_joints_t[w_sub]
+                        mo = m_offset_t[w_sub]
+                        md = m_drives_t[w_sub]
+                        jo_m = torch.stack(
+                            [
+                                torch.einsum("sij,sjh->sih", mj, jo_sub[..., 0]) + mo[..., None],
+                                torch.einsum("sij,sjh->sih", mj, jo_sub[..., 1]),
+                                torch.einsum("sij,sjh->sih", md, jo_sub[..., 2]),
+                            ],
+                            dim=-1,
+                        ) * b_batch.mask[sub_idx, :, None, None]
+                        imu_m = torch.einsum("sab,shb->sha", m_imu_t[w_sub], x["imu"][sub_idx])
+                        anc_raw = x["anchor_in"][sub_idx] * a_std_t + a_mean_t
+                        anc_m = (torch.einsum("sab,sb->sa", m_z_t[w_sub], anc_raw) - a_mean_t) / a_std_t
+                        ec_sub = (
+                            (extra["emb_cached"][0][sub_idx], extra["emb_cached"][1][sub_idx])
+                            if "emb_cached" in extra
+                            else None
+                        )
+                        zf_m = model.encode_z_free(
+                            table.take(w_sub), jo_m, imu_m, anc_m, emb_cached=ec_sub
+                        ).float()
+                        m_sign = free_mirror_sign(free_dim, device=device, dtype=zf.dtype)
+                        l_z2 = (zf_m - zf[sub_idx] * m_sign).square().mean()
+                        aux_loss = aux_loss + (args.z2_free_weight * dg_scale) * l_z2
                     if adversary is not None:
                         if opt_adv is not None:
                             # Separate adversary optimizer + bounded uniform-confusion KL (>= 0):
@@ -1521,7 +1576,7 @@ def main() -> int:
                     with amp_ctx():
                         pred = model(table.take(which), **x, **extra)[1]
                     if use_imp and dec_mode == "effort":
-                        u_cmd = pred.float().clamp(-3.5, 3.5)
+                        u_cmd = pred.float().clamp(-30.0, 30.0)
                         g_safe = gain_table[which].clamp_min(1e-6)
                         targets = torch.where(controlled[which], (u_cmd - off) / g_safe, 0.0)
                     elif use_imp and dec_mode != "radian":

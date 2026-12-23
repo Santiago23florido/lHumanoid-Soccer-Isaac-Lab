@@ -287,6 +287,11 @@ def make_pact(inner, term, robot):
         from humanoid_transfer.transfer.latent.pact.v3_flow import V3PlanRunner, load_v3_flow
 
         gen_v3, meta_v3 = load_v3_flow(args_cli.pact_v3_generator, inner.device)
+        v3_autonomous = (
+            args_cli.reference != "physical"
+            if args_cli.reference is not None
+            else bool(term.cfg.autonomous)
+        )
         v3_runner = V3PlanRunner(
             gen_v3,
             int(meta_v3["free_dim"]),
@@ -299,6 +304,9 @@ def make_pact(inner, term, robot):
             seed=args_cli.seed,
             mode=str(meta_v3.get("mode", "hybrid")),
             zero_perp=bool(args_cli.pact_v3_zero_perp),
+            sigma=meta_v3.get("sigma"),
+            autonomous=v3_autonomous,
+            resample_space="generator",
         )
     print(
         f"[capture] PACT {args_cli.pact_model} drives {body}; view {term.view}, units "
@@ -411,6 +419,7 @@ def main() -> int:
                 robot.data.projected_gravity_b,
                 robot.data.root_ang_vel_b,
                 command=term.command,
+                frame=term.frame(),
             )
         return torch.where(teacher_driven[:, None], teacher, student), teacher
 

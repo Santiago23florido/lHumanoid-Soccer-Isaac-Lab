@@ -512,3 +512,76 @@ def test_pact_v31_unified_effort_zero_bypass_and_pure_latent_runner(tmp_path: Pa
             with torch.inference_mode():
                 act2 = drv(policy_obs, q, qd, tgt, grav, omega, command=command)
             assert torch.isfinite(act2).all()
+
+
+def test_v3_plan_runner_autonomous_chaining_and_path_lag(tmp_path: Path):
+    """Verify V3PlanRunner autonomous mode matches ReferenceCommand L4:
+    (1) chains its own committed plans (not body drift),
+    (2) clamps z_free inside [-1, 1],
+    (3) outputs exact heading-frame cumulative path with negative-feedback braking when ahead."""
+    torch.manual_seed(42)
+    free_dim = 16
+    skill_dim = SKILL + free_dim
+    clock = ContractClock(step=0.0774, history=16, horizon=13, commit=6, view=8)
+    cdims = ContractDims(
+        skill=skill_dim,
+        kind="flow",
+        flow_steps=4,
+        flow_hidden=64,
+        memory=16,
+        channels=32,
+        warp_loads=True,
+    )
+    gen = ContractGenerator(cdims, clock).eval()
+    z_syn = torch.randn(64, skill_dim) * 0.2
+    z_syn[:, 22:24] = z_syn[:, 22:24].abs() + 0.2
+    z_syn[:, SKILL:] = torch.tanh(z_syn[:, SKILL:])
+    gen.skill_norm.fit(z_syn)
+    gen.command_norm.fit(torch.randn(64, 3))
+    gen.fit_warp(z_syn)
+    gen.residual_norm.fit(torch.randn(64, clock.horizon * skill_dim) * 0.05)
+
+    # NAO step (dt* = 0.1258 != grid_step 0.0774): exercises log-load resampling & commit_steps=4
+    runner = V3PlanRunner(
+        gen,
+        free_dim,
+        control_dt=0.02,
+        leg_length=0.24801,
+        view=4,
+        num_envs=2,
+        device="cpu",
+        seed=0,
+        mode="hybrid",
+        autonomous=True,
+        resample_space="generator",
+    )
+    z_phys = z_syn[:2, :SKILL].clone()
+    z_free = z_syn[:2, SKILL:].clone()
+    cmd = torch.tensor([[0.493, 0.0, 0.0], [0.493, 0.0, 0.0]])
+    com = torch.zeros(2, 2)
+    yaw = torch.zeros(2)
+
+    # Step 0 anchors start_com at (0, 0)
+    with torch.inference_mode():
+        p0, f0 = runner.step(z_phys, z_free, cmd, frame=(com, yaw))
+    assert p0.shape == (2, 4, SKILL) and f0.shape == (2, 4, free_dim)
+    assert f0.abs().max().item() <= 1.0 + 1e-6
+    assert runner.last_path is not None and runner.last_path.shape == (2, 4, 3)
+
+    # Step 1: env 0 runs WAY ahead (+0.5 m) while env 1 stays at (0, 0); path x for env 0 MUST be lower
+    com_ahead = torch.tensor([[0.50, 0.0], [0.0, 0.0]])
+    with torch.inference_mode():
+        p1, f1 = runner.step(z_phys * 5.0, z_free, cmd, frame=(com_ahead, yaw))
+    assert runner.last_path is not None
+    assert runner.last_path[0, 0, 0].item() < runner.last_path[1, 0, 0].item() - 1.5
+    # Autonomous history ignores the wild z_phys * 5.0 drift on carried steps
+    assert torch.isfinite(p1).all() and f1.abs().max().item() <= 1.0 + 1e-6
+    # Run past commit_steps to verify redraw & autonomous start_com advance
+    for _ in range(runner.commit_steps + 2):
+        with torch.inference_mode():
+            pk, fk = runner.step(z_phys, z_free, cmd, frame=(com, yaw))
+        assert torch.isfinite(pk).all() and fk.abs().max().item() <= 1.0 + 1e-6
+    runner.reset(torch.tensor([0]))
+    with torch.inference_mode():
+        pr, fr = runner.step(z_phys, z_free, cmd, frame=(com_ahead, yaw))
+    assert torch.isfinite(pr).all() and torch.allclose(runner.start_com[0], com_ahead[0])

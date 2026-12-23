@@ -30,7 +30,10 @@ from humanoid_transfer.transfer.latent.contract import (
     ContractClock,
     ContractDims,
     ContractGenerator,
+    plan_integrals,
 )
+from humanoid_transfer.transfer.latent.memory import TimeGrid
+from humanoid_transfer.transfer.latent.resampling import plan_interpolation, resample_rows
 from humanoid_transfer.transfer.latent.pact.anchors import DriveLoads, KinematicAnchors
 from humanoid_transfer.transfer.latent.pact.descriptors import (
     EFFORT_LIMIT_CLIP,
@@ -316,11 +319,14 @@ def encode_expert_capture(
 
 
 class V3PlanRunner:
-    """Closed-loop hybrid ``Z = [z_phys, z_free]`` Flow Matching planner inside :class:`PactDriver`.
+    """Closed-loop Flow Matching planner inside :class:`PactDriver` (matching ``ReferenceCommand`` L4).
 
-    Maintains each env's rolling ``Z`` history at control rate, interpolates onto the
-    generator's dimensionless body-time grid ``Delta*``, redraws a ``43D`` future plan every
-    ``commit`` body-time steps, and interpolates it onto the body's ``view`` future steps.
+    Supports both ``autonomous=True`` (the standard L4 contract: chains its own committed plans
+    with training noise ``sigma``, tracks cumulative reference displacement for exact ``path``
+    lag feedback, and prevents positive-feedback drift across embodiments) and ``autonomous=False``
+    (physical history). Resamples both history and plans in ``resample_space="generator"``
+    (log-warped foot loads via :func:`resample_rows`, avoiding stance-duration bias on bodies
+    whose ``dt*`` differs from the generator grid such as NAO).
     """
 
     def __init__(
@@ -336,6 +342,9 @@ class V3PlanRunner:
         seed: int = 0,
         mode: str = "hybrid",
         zero_perp: bool = False,
+        sigma: torch.Tensor | None = None,
+        autonomous: bool = True,
+        resample_space: str = "generator",
     ) -> None:
         self.generator = generator.to(device).eval()
         self.mode = str(mode)
@@ -343,7 +352,9 @@ class V3PlanRunner:
         self.skill = int(generator.skill)
         if self.mode == "pure_latent":
             if self.skill != self.free_dim or self.free_dim <= 0:
-                raise ValueError(f"pure_latent requires generator.skill == free_dim > 0, got {self.skill} vs {self.free_dim}")
+                raise ValueError(
+                    f"pure_latent requires generator.skill == free_dim > 0, got {self.skill} vs {self.free_dim}"
+                )
         elif self.mode == "phys27":
             if self.skill != SKILL:
                 raise ValueError(f"phys27 requires generator.skill == {SKILL}, got {self.skill}")
@@ -353,101 +364,248 @@ class V3PlanRunner:
         self.device = torch.device(device)
         self.zero_free = bool(zero_free)
         self.zero_perp = bool(zero_perp)
-        self.time_unit = math.sqrt(float(leg_length) / GRAVITY)
+        self.autonomous = bool(autonomous)
+        self.resample_space = str(resample_space)
+        self.leg_length = float(leg_length)
+        self.time_unit = math.sqrt(self.leg_length / GRAVITY)
         self.dt_star = float(control_dt) / self.time_unit
         self.grid_step = float(generator.grid_step.item())
         self.view = int(view)
         self.num_envs = int(num_envs)
-        self.commit_time = float(generator.commit) * self.grid_step
         self.rng = torch.Generator(device=self.device).manual_seed(seed)
 
-        # History buffer length in control steps to cover (history - 1) * grid_step
-        span_hist = (generator.history - 1) * self.grid_step
-        self.hist_len = max(int(math.ceil(span_hist / self.dt_star)) + 2, 2)
+        # Exact TimeGrid and plan_interpolation matching ReferenceCommand (command.py)
+        grid = TimeGrid(step=self.grid_step, samples=int(generator.history))
+        self.interpolation = torch.tensor(
+            grid.interpolation(self.dt_star), dtype=torch.float32, device=self.device
+        )  # (history, hist_steps)
+        self.plan_matrix = plan_interpolation(
+            self.grid_step, int(generator.horizon), self.dt_star
+        ).to(self.device)  # (plan_length, horizon + 1)
+        self.hist_len = int(self.interpolation.shape[1])
+        self.plan_length = int(self.plan_matrix.shape[0])
+        self.commit_steps = max(1, round(int(generator.commit) * self.grid_step / self.dt_star))
+        self._rows = torch.arange(self.num_envs, device=self.device)
+        self._view_offsets = torch.arange(self.view, device=self.device)
+
+        # Training history noise sigma (used in autonomous chaining, matching ReferenceCommand)
+        if sigma is not None and torch.as_tensor(sigma).numel() == self.skill:
+            sig = torch.as_tensor(sigma, dtype=torch.float32, device=self.device).clone()
+            if float(sig.abs().max().item()) == 0.0:
+                sig = None
+        else:
+            sig = None
+        if sig is None:
+            sig = torch.full((self.skill,), 0.15, dtype=torch.float32, device=self.device)
+            if self.mode == "pure_latent":
+                sig[:] = 0.10
+            elif self.mode == "hybrid":
+                sig[SKILL:] = 0.10
+        self.sigma = sig
+
         self.history = torch.zeros(num_envs, self.hist_len, self.skill, device=self.device)
-        self.plan = torch.zeros(num_envs, generator.horizon, self.skill, device=self.device)
-        self.plan_anchor = torch.zeros(num_envs, 1, self.skill, device=self.device)
-        self.plan_age = torch.full((num_envs,), self.commit_time + 1.0, device=self.device)
+        self.plan = torch.zeros(num_envs, self.plan_length, self.skill, device=self.device)
+        self.integrals = torch.zeros(num_envs, self.plan_length, 3, device=self.device)
+        self.start_com = torch.zeros(num_envs, 2, device=self.device)
+        self.start_yaw = torch.zeros(num_envs, device=self.device)
+        self.age = torch.zeros(num_envs, dtype=torch.long, device=self.device)
+        self.has_plan = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
         self.fresh = torch.ones(num_envs, dtype=torch.bool, device=self.device)
-
-        # Precompute linear interpolation weights for history grid
-        hist_offsets = (
-            torch.arange(generator.history - 1, -1, -1, device=self.device, dtype=torch.float32)
-            * self.grid_step
-            / self.dt_star
-        )  # steps back from newest index (hist_len - 1)
-        pos = (self.hist_len - 1) - hist_offsets
-        self._h_i0 = pos.floor().long().clamp(0, self.hist_len - 1)
-        self._h_i1 = (self._h_i0 + 1).clamp(0, self.hist_len - 1)
-        self._h_w1 = (pos - self._h_i0.float()).clamp(0.0, 1.0)[None, :, None]
-
-        self._view_lead = (
-            torch.arange(1, view + 1, device=self.device, dtype=torch.float32) * self.dt_star
-        )  # (view,)
+        self.last_path: torch.Tensor | None = None
 
     def reset(self, ids: torch.Tensor) -> None:
         with torch.inference_mode(False), torch.no_grad():
             idx = ids.detach().clone().to(device=self.device, dtype=torch.long)
             self.fresh[idx] = True
-            self.plan_age[idx] = self.commit_time + 1.0
+            self.has_plan[idx] = False
+            self.age[idx] = 0
 
-    def _advance(self, z_raw: torch.Tensor, command_froude: torch.Tensor) -> torch.Tensor:
-        """Advance rolling history in ``Z`` space and return interpolated ``plan_raw (N, view, D)``."""
+    def _clamp_free_norm(self, z_norm: torch.Tensor) -> torch.Tensor:
+        """Keep the ``z_free`` slice strictly within ``StateEncoder``'s ``[-1, 1]`` tanh range."""
+        if self.mode == "phys27" or self.free_dim <= 0:
+            return z_norm
+        sl = slice(None) if self.mode == "pure_latent" else slice(SKILL, None)
+        mean = self.generator.skill_norm.mean[sl]
+        std = self.generator.skill_norm.std[sl]
+        lo = (-1.0 - mean) / std
+        hi = (1.0 - mean) / std
+        out = z_norm.clone()
+        out[..., sl] = out[..., sl].clamp(min=lo, max=hi)
+        return out
+
+    def _compute_path(
+        self,
+        com: torch.Tensor,
+        yaw: torch.Tensor,
+        idx: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact autonomous reference displacement in the body's heading frame (``command.py``)."""
+        planned = self.integrals[self._rows[:, None], idx]  # (N, view, 3)
+        c = torch.cos(self.start_yaw)[:, None]
+        s = torch.sin(self.start_yaw)[:, None]
+        length = self.leg_length
+        dx = self.start_com[:, None, 0] - com[:, None, 0] + length * (
+            c * planned[..., 0] - s * planned[..., 1]
+        )
+        dy = self.start_com[:, None, 1] - com[:, None, 1] + length * (
+            s * planned[..., 0] + c * planned[..., 1]
+        )
+        cb, sb = torch.cos(yaw)[:, None], torch.sin(yaw)[:, None]
+        turn = self.start_yaw[:, None] + planned[..., 2] - yaw[:, None]
+        path = torch.stack(
+            [
+                (cb * dx + sb * dy) / length,
+                (-sb * dx + cb * dy) / length,
+                torch.atan2(torch.sin(turn), torch.cos(turn)),
+            ],
+            dim=-1,
+        )
+        return torch.nan_to_num(path, nan=0.0).clamp(-50.0, 50.0)
+
+    def _advance(
+        self,
+        z_raw: torch.Tensor,
+        command_froude: torch.Tensor,
+        frame: tuple[torch.Tensor, torch.Tensor] | None = None,
+        decode_phys_fn=None,
+    ) -> torch.Tensor:
+        """Advance history, redraw due plans, and return interpolated ``plan_raw (N, view, D)``."""
         with torch.inference_mode(False), torch.no_grad():
             z_raw = z_raw.detach().clone()
             cmd = command_froude.detach().clone()
-            z_norm = self.generator.skill_norm(z_raw)
-            self.history.copy_(torch.roll(self.history, -1, dims=1))
-            self.history[:, -1] = z_norm
-            if self.fresh.any():
-                f = self.fresh
-                self.history[f] = z_norm[f][:, None, :].expand(-1, self.hist_len, -1)
-                self.fresh[:] = False
+            com = frame[0].detach().clone() if frame is not None else None
+            yaw = frame[1].detach().clone() if frame is not None else None
 
-            due = self.plan_age >= self.commit_time - 1e-6
-            if due.any():
-                ids = torch.nonzero(due).flatten()
-                h_sub = self.history[ids]
-                w_sub = (1.0 - self._h_w1) * h_sub[:, self._h_i0] + self._h_w1 * h_sub[:, self._h_i1]
+            z_norm = self._clamp_free_norm(self.generator.skill_norm(z_raw))
+            refill = self.fresh.clone()
+            carried = ~refill
+
+            filled = z_norm[:, None, :].expand_as(self.history)
+            if self.autonomous:
+                due_idx = self.age.clamp(max=self.plan_length - 1)
+                due = self.plan[self._rows, due_idx]
+                due_noise = torch.randn(
+                    due.shape, generator=self.rng, device=self.device, dtype=due.dtype
+                )
+                due = self._clamp_free_norm(due + self.sigma * due_noise)
+                planned = torch.cat([self.history[:, 1:], due[:, None]], dim=1)
+                following = carried & self.has_plan
+                self.history.copy_(
+                    torch.where(
+                        refill[:, None, None],
+                        filled,
+                        torch.where(following[:, None, None], planned, self.history),
+                    )
+                )
+            else:
+                shifted = torch.cat([self.history[:, 1:], z_norm[:, None]], dim=1)
+                self.history.copy_(
+                    torch.where(
+                        refill[:, None, None],
+                        filled,
+                        torch.where(carried[:, None, None], shifted, self.history),
+                    )
+                )
+
+            self.age.copy_(torch.where(refill, torch.zeros_like(self.age), self.age + 1))
+            draw = refill | (~self.has_plan) | (self.age >= self.commit_steps)
+            if draw.any():
+                ids = torch.nonzero(draw).flatten()
+                anchor = refill[ids] | (~self.has_plan[ids]) | (not self.autonomous)
+                if com is not None and yaw is not None:
+                    held = (self.age[ids] - 1).clamp(0, self.plan_length - 1)
+                    moved = self.integrals[ids, held]
+                    c_s, s_s = torch.cos(self.start_yaw[ids]), torch.sin(self.start_yaw[ids])
+                    ref_com = self.start_com[ids] + self.leg_length * torch.stack(
+                        [
+                            c_s * moved[:, 0] - s_s * moved[:, 1],
+                            s_s * moved[:, 0] + c_s * moved[:, 1],
+                        ],
+                        dim=-1,
+                    )
+                    ref_yaw = self.start_yaw[ids] + moved[:, 2]
+
+                window = resample_rows(
+                    self.generator, self.interpolation, self.history[ids], self.resample_space
+                )
                 noise = torch.randn(
                     len(ids), self.generator.noise_size, generator=self.rng, device=self.device
                 )
-                self.plan_anchor[ids] = h_sub[:, -1:]
-                self.plan[ids] = self.generator.sample(w_sub, cmd[ids], noise)
-                self.plan_age[ids] = 0.0
+                plan = self.generator.sample(window, cmd[ids], noise).float()
+                plan = torch.nan_to_num(plan, nan=0.0).clamp(-50.0, 50.0)
+                plan = self._clamp_free_norm(plan)
+                full = torch.cat([window[:, -1:], plan], dim=1)
+                rows = resample_rows(
+                    self.generator, self.plan_matrix, full, self.resample_space
+                )
+                rows = self._clamp_free_norm(rows)
+                self.plan[ids] = rows
 
-            knots = torch.cat([self.plan_anchor, self.plan], dim=1)
-            lead_grid = (self.plan_age[:, None] + self._view_lead[None, :]) / self.grid_step
-            max_idx = self.generator.horizon
-            i0 = lead_grid.floor().long().clamp(0, max_idx)
-            i1 = (i0 + 1).clamp(0, max_idx)
-            w1 = (lead_grid - i0.float()).clamp(0.0, 1.0)[..., None]
-            row_idx = torch.arange(self.num_envs, device=self.device)[:, None]
-            plan_norm = (1.0 - w1) * knots[row_idx, i0] + w1 * knots[row_idx, i1]
+                plan_raw_grid = self.generator.skill_norm.inverse(plan)
+                if self.mode == "pure_latent":
+                    phys_grid = (
+                        decode_phys_fn(plan_raw_grid.clamp(-1.0, 1.0))
+                        if decode_phys_fn is not None
+                        else None
+                    )
+                else:
+                    phys_grid = plan_raw_grid[..., :SKILL]
+                if phys_grid is not None:
+                    integ = plan_integrals(phys_grid, self.grid_step)
+                    integ = torch.cat([torch.zeros_like(integ[:, :1]), integ], dim=1)
+                    self.integrals[ids] = torch.einsum("lk,nkd->nld", self.plan_matrix, integ)
+                if com is not None and yaw is not None:
+                    self.start_com[ids] = torch.where(anchor[:, None], com[ids], ref_com)
+                    self.start_yaw[ids] = torch.where(anchor, yaw[ids], ref_yaw)
+                self.age[ids] = 0
+                self.has_plan[ids] = True
+
+            self.fresh[:] = False
+            idx = (self.age[:, None] + self._view_offsets[None, :]).clamp(max=self.plan_length - 1)
+            plan_norm = self.plan[self._rows[:, None], idx]
             plan_raw = self.generator.skill_norm.inverse(plan_norm)
-            self.plan_age.add_(self.dt_star)
+            if com is not None and yaw is not None and (
+                self.mode != "pure_latent" or decode_phys_fn is not None
+            ):
+                self.last_path = self._compute_path(com, yaw, idx)
+            else:
+                self.last_path = None
             return plan_raw
 
-    def step_latent(self, z_free: torch.Tensor, command_froude: torch.Tensor) -> torch.Tensor:
+    def step_latent(
+        self,
+        z_free: torch.Tensor,
+        command_froude: torch.Tensor,
+        frame: tuple[torch.Tensor, torch.Tensor] | None = None,
+        decode_phys_fn=None,
+    ) -> torch.Tensor:
         """Pure unified latent Flow Matching (``mode == 'pure_latent'``): ``-> plan_free (N, view, D)``."""
-        plan_free = self._advance(z_free, command_froude).clamp(-1.0, 1.0)
+        plan_free = self._advance(
+            z_free, command_froude, frame=frame, decode_phys_fn=decode_phys_fn
+        ).clamp(-1.0, 1.0)
         if self.zero_free:
             plan_free = torch.zeros_like(plan_free)
         return plan_free
 
-    def step_phys(self, z_phys_raw: torch.Tensor, command_froude: torch.Tensor) -> torch.Tensor:
+    def step_phys(
+        self,
+        z_phys_raw: torch.Tensor,
+        command_froude: torch.Tensor,
+        frame: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Pure 27D physical Flow Matching control (``mode == 'phys27'``): ``-> plan_phys (N, view, 27)``."""
-        return self._advance(z_phys_raw, command_froude)
+        return self._advance(z_phys_raw, command_froude, frame=frame)
 
     def step(
         self,
         z_phys_raw: torch.Tensor,
         z_free: torch.Tensor,
         command_froude: torch.Tensor,
+        frame: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Advance rolling history, redraw due plans, and return ``(plan_phys, plan_free)``."""
         z_raw = torch.cat([z_phys_raw.detach().clone(), z_free.detach().clone()], dim=-1)
-        plan_raw = self._advance(z_raw, command_froude)
+        plan_raw = self._advance(z_raw, command_froude, frame=frame)
         plan_phys = plan_raw[..., :SKILL]
         plan_free = plan_raw[..., SKILL:].clamp(-1.0, 1.0)
         if self.zero_free:

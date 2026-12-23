@@ -195,6 +195,7 @@ class PactDriver:
         gravity: torch.Tensor,
         omega: torch.Tensor,
         command: torch.Tensor | None = None,
+        frame: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """``-> (N, action_dim)`` in the action term's units."""
         n = q.shape[0]
@@ -248,16 +249,27 @@ class PactDriver:
                         (anchor - self.a_mean) / self.a_std,
                         emb_cached=extra.get("emb_cached"),
                     )
-                    plan_free = self.v3_runner.step_latent(z_free_now, cmd_froude)
+                    decode_fn = lambda zf: self.model.decode_phys(zf) * self.z_std + self.z_mean  # noqa: E731
+                    plan_free = self.v3_runner.step_latent(
+                        z_free_now, cmd_froude, frame=frame, decode_phys_fn=decode_fn
+                    )
                     if self.v3_runner.zero_perp and self._proj_phys is not None:
                         plan_free = plan_free @ self._proj_phys.T
-                    plan_phys_hat = self.model.decode_phys(plan_free) * self.z_std + self.z_mean
-                    path = self._path_from_phys(plan_phys_hat, dt_star)
+                    plan_phys_hat = decode_fn(plan_free)
+                    path = (
+                        self.v3_runner.last_path
+                        if self.v3_runner.last_path is not None
+                        else self._path_from_phys(plan_phys_hat, dt_star)
+                    )
                     upcoming = plan_phys_hat
                     extra["plan_free"] = plan_free
                 elif self.v3_runner.mode == "phys27":
-                    upcoming = self.v3_runner.step_phys(estimate, cmd_froude)
-                    path = self._path_from_phys(upcoming, dt_star)
+                    upcoming = self.v3_runner.step_phys(estimate, cmd_froude, frame=frame)
+                    path = (
+                        self.v3_runner.last_path
+                        if self.v3_runner.last_path is not None
+                        else self._path_from_phys(upcoming, dt_star)
+                    )
                 else:
                     z_free_now = self.model.encode_z_free(
                         self.table.take(torch.zeros(n, dtype=torch.long, device=self.device)),
@@ -266,8 +278,14 @@ class PactDriver:
                         (anchor - self.a_mean) / self.a_std,
                         emb_cached=extra.get("emb_cached"),
                     )
-                    upcoming, plan_free = self.v3_runner.step(estimate, z_free_now, cmd_froude)
-                    path = self._path_from_phys(upcoming, dt_star)
+                    upcoming, plan_free = self.v3_runner.step(
+                        estimate, z_free_now, cmd_froude, frame=frame
+                    )
+                    path = (
+                        self.v3_runner.last_path
+                        if self.v3_runner.last_path is not None
+                        else self._path_from_phys(upcoming, dt_star)
+                    )
                     extra["plan_free"] = plan_free
             if self.impedance_anchor:
                 phys = self.drive.operational_anchor_from_ratio(q, gravity, commanded)
@@ -337,18 +355,29 @@ class PactDriver:
                     if self._emb_one is not None
                     else None,
                 )
-                pf_orig = self.v3_runner.step_latent(z_free_now, cmd_froude)
+                decode_fn = lambda zf: self.model.decode_phys(zf) * self.z_std + self.z_mean  # noqa: E731
+                pf_orig = self.v3_runner.step_latent(
+                    z_free_now, cmd_froude, frame=frame, decode_phys_fn=decode_fn
+                )
                 if self.v3_runner.zero_perp and self._proj_phys is not None:
                     pf_orig = pf_orig @ self._proj_phys.T
-                upcoming = self.model.decode_phys(pf_orig) * self.z_std + self.z_mean
-                path = self._path_from_phys(upcoming, dt_star)
+                upcoming = decode_fn(pf_orig)
+                path = (
+                    self.v3_runner.last_path
+                    if self.v3_runner.last_path is not None
+                    else self._path_from_phys(upcoming, dt_star)
+                )
                 up_m = upcoming @ self._m_z.T
                 pf_m = pf_orig * self._m_free
                 path_m = path @ self._m_path.T
                 extra["plan_free"] = torch.cat([pf_orig, pf_m], dim=0)
             elif self.v3_runner.mode == "phys27":
-                upcoming = self.v3_runner.step_phys(estimate, cmd_froude)
-                path = self._path_from_phys(upcoming, dt_star)
+                upcoming = self.v3_runner.step_phys(estimate, cmd_froude, frame=frame)
+                path = (
+                    self.v3_runner.last_path
+                    if self.v3_runner.last_path is not None
+                    else self._path_from_phys(upcoming, dt_star)
+                )
                 up_m = upcoming @ self._m_z.T
                 path_m = path @ self._m_path.T
             else:
@@ -366,8 +395,14 @@ class PactDriver:
                     if self._emb_one is not None
                     else None,
                 )
-                upcoming, pf_orig = self.v3_runner.step(estimate, z_free_now, cmd_froude)
-                path = self._path_from_phys(upcoming, dt_star)
+                upcoming, pf_orig = self.v3_runner.step(
+                    estimate, z_free_now, cmd_froude, frame=frame
+                )
+                path = (
+                    self.v3_runner.last_path
+                    if self.v3_runner.last_path is not None
+                    else self._path_from_phys(upcoming, dt_star)
+                )
                 up_m = upcoming @ self._m_z.T
                 pf_m = pf_orig * self._m_free
                 path_m = path @ self._m_path.T

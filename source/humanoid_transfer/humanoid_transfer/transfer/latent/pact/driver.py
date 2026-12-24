@@ -99,6 +99,24 @@ class PactDriver:
             self.model = HptPolicy(dims).to(device).eval()
             body_id = dims.bodies.index(descriptor.name)
             self.routing = {"body_ids": torch.full((num_envs,), body_id, device=device)}
+        elif kind == "bot":  # Body Transformer / GET-Zero (CoRL 2024)
+            from humanoid_transfer.transfer.latent.pact.baselines import BotDims, BotPolicy
+
+            dims = BotDims(**checkpoint["dims"])
+            self.model = BotPolicy(dims).to(device).eval()
+        elif kind == "modumorph":  # ModuMorph hypernetwork (ICML 2023)
+            from humanoid_transfer.transfer.latent.pact.baselines import (
+                ModuMorphDims,
+                ModuMorphPolicy,
+            )
+
+            dims = ModuMorphDims(**checkpoint["dims"])
+            self.model = ModuMorphPolicy(dims).to(device).eval()
+        elif kind == "urmav2":  # URMAv2 attention-decoder + WeightNorm (2025)
+            from humanoid_transfer.transfer.latent.pact.baselines import UrmaV2Dims, UrmaV2Policy
+
+            dims = UrmaV2Dims(**checkpoint["dims"])
+            self.model = UrmaV2Policy(dims).to(device).eval()
         else:
             dims = PactDims(**checkpoint["dims"])
             self.model = PactPolicy(dims).to(device).eval()

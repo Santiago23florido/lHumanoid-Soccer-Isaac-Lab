@@ -114,6 +114,14 @@ from humanoid_transfer.transfer.latent.pact.descriptors import (  # noqa: E402
     contact_joints,
     describe,
 )
+from humanoid_transfer.transfer.latent.pact.baselines import (  # noqa: E402
+    BotDims,
+    BotPolicy,
+    ModuMorphDims,
+    ModuMorphPolicy,
+    UrmaV2Dims,
+    UrmaV2Policy,
+)
 from humanoid_transfer.transfer.latent.pact.hpt import HptDims, HptPolicy  # noqa: E402
 from humanoid_transfer.transfer.latent.pact.mirror import SampleMirror  # noqa: E402
 from humanoid_transfer.transfer.latent.pact.model import PactDims, stack_bodies  # noqa: E402
@@ -151,12 +159,24 @@ TEACHER_VARIANTS = {body: entry["variant"] for body, entry in _TEACHERS.items()}
 ADAPT_LR = {"zero": 0.0, "etune": 1e-3, "bitfit": 1e-3, "full": 1e-4, "stem": 3e-4}
 """G-N3's learning rates (G-N1's: residuals and biases 1e-3, every weight 1e-4; a body's
 new stem and head, trained from their initialisation, at the trainer's own 3e-4)."""
-PREFIX = {"pact_d": "d0", "pact_na": "na0", "pact_nb": "nb0", "urma_d": "u0", "hpt_d": "h0"}
+PREFIX = {
+    "pact_d": "d0",
+    "pact_na": "na0",
+    "pact_nb": "nb0",
+    "urma_d": "u0",
+    "hpt_d": "h0",
+    "bot_d": "b0",
+    "modumorph_d": "m0",
+    "urmav2_d": "u20",
+}
 """Saved-model name prefix of each shared arm (``logs/pact/models/``)."""
 ADAPT_ARMS = {
     "pact": ("zero", "etune", "bitfit", "full"),
     "urma": ("zero", "bitfit", "full"),
     "hpt": ("stem", "full"),
+    "bot": ("zero", "bitfit", "full"),
+    "modumorph": ("zero", "bitfit", "full"),
+    "urmav2": ("zero", "bitfit", "full"),
 }
 
 
@@ -728,7 +748,7 @@ def main() -> int:
     parser.add_argument(
         "--arms",
         default="hold,pact_d,mlp_d",
-        help="of hold,pact_d,pact_na,pact_nb,urma_d,hpt_d,mlp_d",
+        help="of hold,pact_d,pact_na,pact_nb,urma_d,hpt_d,bot_d,modumorph_d,urmav2_d,mlp_d",
     )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--output", type=Path, default=REPO / "transfer/results/icml_gate_d0.json")
@@ -1012,10 +1032,14 @@ def main() -> int:
         for i, b in enumerate(bodies):
             predictions["hold"][i] = b.hold[b.evaluate]
 
-    shared = [arm for arm in ("pact_d", "pact_na", "pact_nb", "urma_d", "hpt_d") if arm in arms]
+    shared = [
+        arm
+        for arm in ("pact_d", "pact_na", "pact_nb", "urma_d", "hpt_d", "bot_d", "modumorph_d", "urmav2_d")
+        if arm in arms
+    ]
     if init is not None and len(shared) != 1:
         raise ValueError(
-            "--init continues one model: give one of pact_d, pact_na, pact_nb, urma_d, hpt_d"
+            "--init continues one model: give one of pact_d, pact_na, pact_nb, urma_d, hpt_d, bot_d, modumorph_d, urmav2_d"
         )
     amp_ctx = (
         (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16))
@@ -1088,6 +1112,56 @@ def main() -> int:
                 dims = UrmaDims(history=args.history, plan_steps=steps_max)
             model = UrmaPolicy(dims).to(device)
             anchor_weight = 0.0  # no anchored fields
+        elif arm == "bot_d":
+            kind = "bot"
+            if init is not None and init.get("kind") == "bot":
+                dims = BotDims(**init["dims"])
+            elif args.width >= 256:
+                dims = BotDims(history=args.history, width=320, heads=8, depth=6)
+            else:
+                dims = BotDims(history=args.history, width=192, heads=6, depth=4)
+            model = BotPolicy(dims).to(device)
+            anchor_weight = 0.0
+        elif arm == "modumorph_d":
+            kind = "modumorph"
+            if init is not None and init.get("kind") == "modumorph":
+                dims = ModuMorphDims(**init["dims"])
+            elif args.width >= 256:
+                dims = ModuMorphDims(history=args.history, width=256, heads=8, depth=5, hyper_hidden=256, rank=32)
+            else:
+                dims = ModuMorphDims(history=args.history, width=160, heads=4, depth=4, hyper_hidden=128, rank=16)
+            model = ModuMorphPolicy(dims).to(device)
+            anchor_weight = 0.0
+        elif arm == "urmav2_d":
+            kind = "urmav2"
+            if init is not None and init.get("kind") == "urmav2":
+                dims = UrmaV2Dims(**init["dims"])
+            elif args.width >= 256:
+                dims = UrmaV2Dims(
+                    history=args.history,
+                    plan_steps=steps_max,
+                    description=256,
+                    joint=384,
+                    pool_slots=8,
+                    action_tokens=8,
+                    core=1280,
+                    decoder_heads=8,
+                    decoder_layers=2,
+                )
+            else:
+                dims = UrmaV2Dims(
+                    history=args.history,
+                    plan_steps=steps_max,
+                    description=128,
+                    joint=192,
+                    pool_slots=4,
+                    action_tokens=4,
+                    core=768,
+                    decoder_heads=4,
+                    decoder_layers=2,
+                )
+            model = UrmaV2Policy(dims).to(device)
+            anchor_weight = 0.0
         else:
             kind = "hpt"
             if init is not None and init.get("kind") == "hpt":

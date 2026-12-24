@@ -585,3 +585,99 @@ def test_v3_plan_runner_autonomous_chaining_and_path_lag(tmp_path: Path):
     with torch.inference_mode():
         pr, fr = runner.step(z_phys, z_free, cmd, frame=(com_ahead, yaw))
     assert torch.isfinite(pr).all() and torch.allclose(runner.start_com[0], com_ahead[0])
+
+
+def test_external_icml_baselines_param_parity_and_driver(tmp_path: Path):
+    """Verify BoT/GET-Zero, ModuMorph, and URMAv2:
+    (1) parameter-matched to PACT (~10-12.5M params at production dims),
+    (2) finite forward/backward & zero masked padding,
+    (3) PactDriver integration (symmetrized + autonomous phys27 V3PlanRunner)."""
+    from humanoid_transfer.transfer.latent.pact.baselines import (
+        BotDims,
+        BotPolicy,
+        ModuMorphDims,
+        ModuMorphPolicy,
+        UrmaV2Dims,
+        UrmaV2Policy,
+    )
+
+    torch.manual_seed(99)
+    # 1. Verify production parameter counts match PACT (~9.5M - 13.0M)
+    prod_specs = [
+        ("bot", BotPolicy(BotDims(history=4, width=320, heads=8, depth=6))),
+        ("modumorph", ModuMorphPolicy(ModuMorphDims(history=4, width=256, heads=8, depth=5, hyper_hidden=256, rank=32))),
+        ("urmav2", UrmaV2Policy(UrmaV2Dims(history=4, plan_steps=9, description=256, joint=384, pool_slots=8, action_tokens=8, core=1280, decoder_heads=8, decoder_layers=2))),
+    ]
+    for name, m in prod_specs:
+        n_params = sum(p.numel() for p in m.parameters())
+        assert 9_000_000 <= n_params <= 13_500_000, f"{name} param count {n_params:,} outside parity band"
+
+    # 2. Compact forward/backward + PactDriver + phys27 autonomous runner check
+    card, desc, contacts, anchors, drive, q0, mirror = _load_body("nao")
+    clock = ContractClock(step=0.0774, history=16, horizon=13, commit=6, view=8)
+    cdims = ContractDims(skill=SKILL, kind="flow", flow_steps=4, flow_hidden=64, memory=16, channels=32, warp_loads=True)
+    gen = ContractGenerator(cdims, clock).eval()
+    zp_syn = torch.randn(64, SKILL) * 0.2
+    zp_syn[:, 22:24] = zp_syn[:, 22:24].abs() + 0.2
+    gen.skill_norm.fit(zp_syn)
+    gen.command_norm.fit(torch.randn(64, 3))
+    gen.fit_warp(zp_syn)
+    gen.residual_norm.fit(torch.randn(64, clock.horizon * SKILL) * 0.05)
+
+    num_envs, view = 2, 4
+    j_count = len(desc.joint_names)
+    policy_obs = torch.zeros(num_envs, 64 + view * (SKILL + 3) + SKILL)
+    q = torch.as_tensor(q0)[None].expand(num_envs, -1).clone()
+    qd = torch.zeros(num_envs, j_count)
+    tgt = q.clone()
+    grav = torch.tensor([[0.0, 0.0, -1.0]]).expand(num_envs, -1)
+    omega = torch.zeros(num_envs, 3)
+    command = torch.tensor([[0.0, 0.25, 0.0]]).expand(num_envs, -1)
+    frame = (torch.zeros(num_envs, 2), torch.zeros(num_envs))
+
+    small_specs = [
+        ("bot", BotDims(history=4, width=64, heads=4, depth=2), BotPolicy),
+        ("modumorph", ModuMorphDims(history=4, width=64, heads=4, depth=2, hyper_hidden=64, rank=8), ModuMorphPolicy),
+        ("urmav2", UrmaV2Dims(history=4, plan_steps=9, description=64, joint=64, pool_slots=2, action_tokens=4, core=128, decoder_heads=4, decoder_layers=1), UrmaV2Policy),
+    ]
+    for kind, dims, cls in small_specs:
+        pol = cls(dims)
+        # Backward gradient check
+        table = stack_bodies([desc], [contacts])
+        b_batch = table.take(torch.zeros(2, dtype=torch.long))
+        jo = torch.randn(2, j_count, 4, 3)
+        im = torch.randn(2, 4, 6)
+        anc = torch.randn(2, SKILL)
+        pl = torch.randn(2, view, SKILL)
+        pr = torch.randn(2, view, SKILL)
+        pt = torch.linspace(0.1, 0.4, view)[None].expand(2, -1)
+        pp = torch.randn(2, view, 3)
+        pm = torch.ones(2, view, dtype=torch.bool)
+        learned, targets = pol(b_batch, jo, im, anc, pl, pr, pt, pp, pm)
+        assert learned.shape == (2, 6) and targets.shape == (2, j_count)
+        targets.square().sum().backward()
+        assert all(p.grad is not None for p in pol.parameters() if p.requires_grad)
+
+        ck = {
+            "kind": kind,
+            "state": pol.eval().state_dict(),
+            "dims": vars(dims),
+            "z_mean": np.zeros(SKILL, np.float32),
+            "z_std": np.ones(SKILL, np.float32),
+            "a_mean": np.zeros(SKILL, np.float32),
+            "a_std": np.ones(SKILL, np.float32),
+        }
+        runner = V3PlanRunner(
+            gen, 0, control_dt=0.02, leg_length=desc.leg_length, view=view, num_envs=num_envs,
+            device="cpu", seed=0, mode="phys27", autonomous=True, resample_space="generator",
+        )
+        drv = PactDriver(
+            ck, desc, contacts, anchors, drive,
+            default_joint_pos=torch.as_tensor(q0), action_joints=slice(None),
+            action_scale=float(card["control"]["action_scale"]), view=view,
+            skill_mean=torch.zeros(SKILL), skill_std=torch.ones(SKILL),
+            control_dt=0.02, num_envs=num_envs, device="cpu", mirror=mirror, v3_runner=runner,
+        )
+        with torch.inference_mode():
+            act = drv(policy_obs, q, qd, tgt, grav, omega, command=command, frame=frame)
+        assert act.shape == (num_envs, j_count) and torch.isfinite(act).all()

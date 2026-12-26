@@ -650,6 +650,11 @@ def main() -> int:
     parser.add_argument(
         "--probes", type=int, default=0, help="with --adapt: the body's training probes (0: all)"
     )
+    parser.add_argument(
+        "--eval-seen",
+        action="store_true",
+        help="with --adapt: also evaluate the previously-seen bodies after adaptation to measure forgetting",
+    )
     parser.add_argument("--anchor-weight", type=float, default=None)
     parser.add_argument(
         "--no-impedance-anchor",
@@ -1238,20 +1243,22 @@ def main() -> int:
                 if balanced_v3:
                     opt_adv = torch.optim.AdamW(adversary.parameters(), lr=1e-3, weight_decay=1e-4)
 
-        def refresh_z_free_cache() -> None:
+        def refresh_z_free_cache(eval_all: bool = False) -> None:
             if free_dim <= 0:
                 return
             was_train = model.training
             model.eval()
             with torch.no_grad():
-                e_all, d_all = (
-                    model.embodiment(table)
-                    if not isinstance(model.embodiment, BodyResidual)
-                    else (None, None)
+                inner_emb = (
+                    model.embodiment.inner
+                    if isinstance(model.embodiment, BodyResidual)
+                    else model.embodiment
                 )
+                e_all, d_all = inner_emb(table)
                 for b_i, b in enumerate(bodies):
-                    if args.adapt and b_i != added:
+                    if args.adapt and b_i != added and not eval_all:
                         continue
+                    use_residual = isinstance(model.embodiment, BodyResidual) and b_i == added
                     j_i = b.joint_obs.shape[1]
                     n_total = len(b.label)
                     step_sz = 4096
@@ -1263,7 +1270,7 @@ def main() -> int:
                         imu_u = b.imu[s0:s1].astype(np.float32)
                         anc_u = (b.anchor_in[s0:s1].astype(np.float32) - a_mean) / a_std
                         w_i = torch.full((bsz,), b_i, device=device, dtype=torch.long)
-                        ec = (e_all[w_i], d_all[w_i]) if e_all is not None else None
+                        ec = None if use_residual else (e_all[w_i], d_all[w_i])
                         with amp_ctx():
                             zf = model.encode_z_free(
                                 table.take(w_i), as_t(obs_u), as_t(imu_u), as_t(anc_u), emb_cached=ec
@@ -1604,19 +1611,25 @@ def main() -> int:
             extra_params=(extra_v3_params or None), on_step=on_step_v3,
         )
         model.eval()
-        refresh_z_free_cache()
+        eval_seen_bodies = bool(args.adapt and args.eval_seen)
+        refresh_z_free_cache(eval_all=eval_seen_bodies)
         params[arm] = sum(p.numel() for p in model.parameters())
         for i, b in enumerate(bodies):
-            if args.adapt and i != added:
-                continue  # G-N3 reads the added body
+            if args.adapt and i != added and not eval_seen_bodies:
+                continue  # G-N3 reads the added body (unless --eval-seen measures retention)
             if kind == "hpt" and i not in train_index:
                 continue  # a body HPT was not trained on has an untrained stem and head
             out = []
             with torch.no_grad():
+                use_residual = kind == "pact" and isinstance(model.embodiment, BodyResidual) and i == added
                 e_all, d_all = (
-                    model.embodiment(table)
-                    if kind == "pact" and not isinstance(model.embodiment, BodyResidual)
-                    else (None, None)
+                    (None, None)
+                    if (kind != "pact" or use_residual)
+                    else (
+                        model.embodiment.inner(table)
+                        if isinstance(model.embodiment, BodyResidual)
+                        else model.embodiment(table)
+                    )
                 )
                 for rows in chunks(np.nonzero(b.evaluate)[0]):
                     x = batch(i, rows, include_phys=use_imp, include_meta=(free_dim > 0))
@@ -1756,7 +1769,7 @@ def main() -> int:
         "bodies": {},
     }
     for i, b in enumerate(bodies):
-        if args.adapt and i != added:
+        if args.adapt and i != added and not args.eval_seen:
             continue
         moved = b.controlled
         truth = b.label[b.evaluate][:, moved]

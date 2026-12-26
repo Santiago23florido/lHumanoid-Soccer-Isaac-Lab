@@ -8,7 +8,7 @@
 # Usage:
 #   bash transfer/scripts/pact_v3_held_out.sh <pact_model.pt> <v3_gen.pt> <tag> [task] [zero_free] [bodies]
 #
-#   task      : sidestep (default) | backward | flat | jog
+#   task      : sidestep (default) | backward | flat | jog | rough
 #   zero_free : 0 (full 43D Z=[z_phys, z_free], default) | 1 (ablation zeroing z_free plan)
 #   bodies    : space-separated body list (default: all registered bodies)
 set -uo pipefail
@@ -69,8 +69,16 @@ turning 0.3 0.2 0.3"
     zs_cmds="mid 1.25 0 0"
     last_cmd="mid"
     ;;
+  rough)
+    zs_task="rough"
+    zs_gen="logs/contract/mt18_no_sidestep/generator.pt"
+    zs_cmds="rough_fwd 0.60 0 0
+rough_turn_l 0.50 0 0.80
+rough_turn_r 0.50 0 -0.80"
+    last_cmd="rough_turn_r"
+    ;;
   *)
-    echo "Unknown task_kind: $task_kind (expected sidestep|backward|flat|jog)" >&2
+    echo "Unknown task_kind: $task_kind (expected sidestep|backward|flat|jog|rough)" >&2
     exit 2
     ;;
 esac
@@ -80,15 +88,23 @@ gen_stem="$(basename "$(dirname "$zs_gen")")"
 for body in $bodies; do
   b_tag="${tag}_${body}"
   final_json="transfer/results/zero_shot_${body}_${b_tag}_${gen_stem}_own_auto_kin_l4_${last_cmd}.json"
-  if [ "$task_kind" != "backward" ] && [ -f "$final_json" ]; then
+  if [ "$task_kind" != "backward" ] && [ "$task_kind" != "rough" ] && [ -f "$final_json" ]; then
     echo "[skip] $b_tag ($task_kind) already evaluated"
     continue
   fi
   args="$(teacher_args "$body")" || { echo "[warn] $body: no teacher"; continue; }
   read -r run checkpoint <<< "$args"
 
-  if [ "$task_kind" = "backward" ]; then
-    # Backward uses base_backward_dart.npz as the G1 teacher reference directly.
+  if [ "$task_kind" = "backward" ] || [ "$task_kind" = "rough" ]; then
+    # Backward and rough use their G1 dart captures directly as the teacher reference.
+    if [ "$task_kind" = "rough" ]; then
+      ref_npz="g1/rollouts/rough_dart.npz"
+      [ ! -f "$ref_npz" ] && ref_npz="g1/rollouts/flat_dart.npz"
+      file_mid="v3rough"
+    else
+      ref_npz="g1/rollouts/base_backward_dart.npz"
+      file_mid="v3back"
+    fi
     ( conditions "$body"
       export HUMANOID_CONTRACT="$root/logs/contract/${gen_stem}_zs_${body}_${teacher}_${body}/generator.pt"
       if [ ! -f "$HUMANOID_CONTRACT" ]; then
@@ -103,21 +119,26 @@ for body in $bodies; do
       [ "$teacher_symmetrised" = 1 ] && pact_flags+=(--pact-symmetrize)
       [ "$zero_free" = 1 ] && pact_flags+=(--pact-v3-zero-free)
       [ "$zero_free" = 2 ] && pact_flags+=(--pact-v3-zero-perp)
+      if [ -n "${ZS_PUSH:-}" ]; then
+        read -r push_spd push_int <<< "${ZS_PUSH}"
+        pact_flags+=(--push "$push_spd" "$push_int")
+      fi
+      ref_mode="${ZS_REFERENCE:-autonomous}"
       while read -r cname vx vy wz; do
         svx=$("$python" -c "print($vx * $teacher_speed_scale)")
         svy=$("$python" -c "print($vy * $teacher_speed_scale)")
         swz=$("$python" -c "print($wz * $teacher_turn_scale)")
-        out_npz="$teacher_rollouts/zs_${b_tag}_v3back_${cname}.npz"
-        out_json="transfer/results/zero_shot_${body}_${b_tag}_v3back_l4_${cname}.json"
+        out_npz="$teacher_rollouts/zs_${b_tag}_${file_mid}_${cname}.npz"
+        out_json="transfer/results/zero_shot_${body}_${b_tag}_${file_mid}_l4_${cname}.json"
         [ -f "$out_json" ] && continue
         "$python" -u transfer/scripts/capture_contract.py --headless \
           --task-id "$teacher_play_task" --driver-policy "$pol" \
           --steps "${ZS_STEPS:-900}" --settle-steps "${ZS_SETTLE:-100}" \
-          --num-envs 32 --reference autonomous --estimator kinematic \
+          --num-envs 32 --reference "$ref_mode" --estimator kinematic \
           --command "$svx" "$svy" "$swz" "${pact_flags[@]}" \
           --output "$out_npz"
         "$python" transfer/scripts/evaluate_contract.py \
-          --run "teacher=g1/rollouts/base_backward_dart.npz" \
+          --run "teacher=$ref_npz" \
           --run "encoder=$out_npz" \
           --output "$out_json"
         [ "$clean_npz" = 1 ] && rm -f "$out_npz"

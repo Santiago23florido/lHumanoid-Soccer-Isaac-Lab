@@ -51,6 +51,21 @@ MODES = {
         "command_g1": (0.0, 0.25, 0.0),
         "cam_offset_L": (2.85, -1.05, 0.50),
     },
+    "sidestep_fast": {
+        "generator": "mt18_no_sidestep",
+        "command_g1": (0.0, 0.45, 0.0),
+        "cam_offset_L": (2.85, -1.05, 0.50),
+    },
+    "backward": {
+        "generator": "mt18_no_sidestep",
+        "command_g1": (-0.50, 0.0, 0.0),
+        "cam_offset_L": (1.8, -2.75, 0.50),
+    },
+    "jog": {
+        "generator": "base_jog_b4",
+        "command_g1": (1.25, 0.0, 0.0),
+        "cam_offset_L": (1.6, -2.85, 0.50),
+    },
 }
 
 
@@ -91,6 +106,7 @@ parser.add_argument("--body", required=True, choices=("g1", "nao", "h1", "cassie
 parser.add_argument("--mode", required=True, choices=tuple(MODES.keys()))
 parser.add_argument("--driver", choices=("pact", "teacher"), default="pact")
 parser.add_argument("--pact-model", type=Path, default=None)
+parser.add_argument("--pact-v3-generator", type=Path, default=None, help="PACT v3 43D Flow Matching generator.")
 parser.add_argument("--teacher-policy", type=Path, default=None, help="Override TorchScript teacher path.")
 parser.add_argument("--upright-height", choices=("0", "1"), default=None, help="Set HUMANOID_UPRIGHT_HEIGHT.")
 parser.add_argument("--output", type=Path, required=True)
@@ -180,6 +196,25 @@ def _make_pact(inner, term, robot, body: str, model_path: Path) -> PactDriver:
     if getattr(term.cfg, "observe_units", None):
         norm = load_contract(term.cfg.observe_units, inner.device).generator.skill_norm
     mirror = SampleMirror.for_body(_REPO_ROOT, body, descriptor.joint_names, default.cpu().numpy())
+    v3_runner = None
+    if args_cli.pact_v3_generator is not None:
+        from humanoid_transfer.transfer.latent.pact.v3_flow import V3PlanRunner, load_v3_flow
+
+        gen_v3, meta_v3 = load_v3_flow(args_cli.pact_v3_generator, inner.device)
+        v3_runner = V3PlanRunner(
+            gen_v3,
+            int(meta_v3["free_dim"]),
+            float(inner.step_dt),
+            float(descriptor.leg_length),
+            term.view,
+            inner.num_envs,
+            inner.device,
+            seed=args_cli.seed,
+            mode=str(meta_v3.get("mode", "hybrid")),
+            sigma=meta_v3.get("sigma"),
+            autonomous=True,
+            resample_space="generator",
+        )
 
     return PactDriver(
         checkpoint,
@@ -197,6 +232,7 @@ def _make_pact(inner, term, robot, body: str, model_path: Path) -> PactDriver:
         inner.num_envs,
         inner.device,
         mirror=mirror,
+        v3_runner=v3_runner,
     )
 
 
@@ -259,6 +295,8 @@ def main() -> int:
                 robot.data.joint_pos_target,
                 robot.data.projected_gravity_b,
                 robot.data.root_ang_vel_b,
+                command=term.command,
+                frame=term.frame(),
             )
 
     registry = json.loads((_REPO_ROOT / "transfer/bodies/bodies.json").read_text("utf-8"))

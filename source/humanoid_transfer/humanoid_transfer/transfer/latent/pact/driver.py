@@ -80,6 +80,7 @@ class PactDriver:
         num_envs: int,
         device: torch.device | str,
         mirror=None,
+        v3_runner=None,
     ) -> None:
         kind = checkpoint.get("kind", "pact")
         self.routing: dict = {}
@@ -98,6 +99,24 @@ class PactDriver:
             self.model = HptPolicy(dims).to(device).eval()
             body_id = dims.bodies.index(descriptor.name)
             self.routing = {"body_ids": torch.full((num_envs,), body_id, device=device)}
+        elif kind == "bot":  # Body Transformer / GET-Zero (CoRL 2024)
+            from humanoid_transfer.transfer.latent.pact.baselines import BotDims, BotPolicy
+
+            dims = BotDims(**checkpoint["dims"])
+            self.model = BotPolicy(dims).to(device).eval()
+        elif kind == "modumorph":  # ModuMorph hypernetwork (ICML 2023)
+            from humanoid_transfer.transfer.latent.pact.baselines import (
+                ModuMorphDims,
+                ModuMorphPolicy,
+            )
+
+            dims = ModuMorphDims(**checkpoint["dims"])
+            self.model = ModuMorphPolicy(dims).to(device).eval()
+        elif kind == "urmav2":  # URMAv2 attention-decoder + WeightNorm (2025)
+            from humanoid_transfer.transfer.latent.pact.baselines import UrmaV2Dims, UrmaV2Policy
+
+            dims = UrmaV2Dims(**checkpoint["dims"])
+            self.model = UrmaV2Policy(dims).to(device).eval()
         else:
             dims = PactDims(**checkpoint["dims"])
             self.model = PactPolicy(dims).to(device).eval()
@@ -123,6 +142,18 @@ class PactDriver:
         self.decoupled_anchor = (
             str(getattr(dims, "decoupled_anchor", "")) if self.impedance_anchor else ""
         )
+        self.free_plan_dim = int(getattr(dims, "free_plan_dim", 0)) if kind == "pact" else 0
+        self.unified_plan = bool(kind == "pact" and getattr(dims, "unified_plan", False))
+        # Orthogonal projector onto W_phys row space for causal z_perp ablation (unified_plan only)
+        self._proj_phys: torch.Tensor | None = None
+        if self.unified_plan:
+            with torch.no_grad():
+                w_p = self.model.phys_readout.weight.detach().float()  # (27, D)
+                pinv = torch.linalg.pinv(w_p)  # (D, 27)
+                self._proj_phys = (pinv @ w_p).to(device)  # (D, D)
+        self.leg_length = float(descriptor.leg_length)
+        self.speed_unit = float(math.sqrt(GRAVITY * self.leg_length))
+        self.control_dt = float(control_dt)
         self.anchors, self.drive = anchors.to(device), drive.to(device)
         self.q0 = default_joint_pos.to(device)
         self.action_joints = action_joints
@@ -142,6 +173,8 @@ class PactDriver:
         self.imu_history = torch.zeros(num_envs, history, 6, device=device)
         self.fresh = torch.ones(num_envs, dtype=torch.bool, device=device)
         self.symmetrize = mirror is not None
+        self.v3_runner = v3_runner
+        self._m_free = None
         if mirror is not None:
             self._m_joints = as_t(mirror.joints)
             self._m_offset = as_t(mirror.offset)
@@ -151,10 +184,24 @@ class PactDriver:
             self._m_z = as_t(mirror.z)
             self._m_path = as_t(mirror.path(np.eye(3, dtype=np.float32)))
             self._m_wrench = as_t(mirror.wrench_matrix)
+            if v3_runner is not None and v3_runner.free_dim > 0:
+                from humanoid_transfer.transfer.latent.pact.align import free_mirror_sign
+
+                self._m_free = free_mirror_sign(v3_runner.free_dim, device=self.device)
 
     def reset(self, ids: torch.Tensor) -> None:
         """Environments ``ids`` start an episode: their history refills on the next step."""
         self.fresh[ids] = True
+        if self.v3_runner is not None:
+            self.v3_runner.reset(ids)
+
+    @staticmethod
+    def _path_from_phys(plan_phys: torch.Tensor, dt_star: float) -> torch.Tensor:
+        """Integrate dimensionless ``(vx, vy, wz)`` from a raw ``z_phys`` plan into ``(N, V, 3)``."""
+        vx = plan_phys[..., S["com_velocity"].start]
+        vy = plan_phys[..., S["com_velocity"].start + 1]
+        wz = plan_phys[..., S["base_angular_velocity"].start + 2]
+        return torch.cumsum(torch.stack([vx, vy, wz], dim=-1) * dt_star, dim=1)
 
     @torch.no_grad()
     def __call__(
@@ -165,6 +212,8 @@ class PactDriver:
         target: torch.Tensor,
         gravity: torch.Tensor,
         omega: torch.Tensor,
+        command: torch.Tensor | None = None,
+        frame: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """``-> (N, action_dim)`` in the action term's units."""
         n = q.shape[0]
@@ -187,6 +236,19 @@ class PactDriver:
         anchor = anchor_inputs(self.anchors, self.drive, q, qd, gravity, omega, target)
         tail = policy_obs[:, policy_obs.shape[-1] - (self.view * (SKILL + 3) + SKILL) :]
         upcoming, estimate, path = plan_from_view(tail, self.view, self.skill_mean, self.skill_std)
+        cmd_froude = None
+        if self.v3_runner is not None:
+            if command is None:
+                cmd_froude = q.new_zeros(n, 3)
+            else:
+                cmd_froude = torch.stack(
+                    [
+                        command[:, 0] / self.speed_unit,
+                        command[:, 1] / self.speed_unit,
+                        command[:, 2] * self.time_unit,
+                    ],
+                    dim=-1,
+                )
         if not self.symmetrize:
             mask = torch.ones(n, self.view, dtype=torch.bool, device=self.device)
             extra = dict(self.routing)
@@ -195,6 +257,54 @@ class PactDriver:
                     self._emb_one[0].expand(n, -1, -1),
                     self._emb_one[1].expand(n, -1, -1),
                 )
+            if self.v3_runner is not None:
+                dt_star = self.control_dt / self.time_unit
+                if self.v3_runner.mode == "pure_latent":
+                    z_free_now = self.model.encode_z_free(
+                        self.table.take(torch.zeros(n, dtype=torch.long, device=self.device)),
+                        self.joint_history,
+                        self.imu_history,
+                        (anchor - self.a_mean) / self.a_std,
+                        emb_cached=extra.get("emb_cached"),
+                    )
+                    decode_fn = lambda zf: self.model.decode_phys(zf) * self.z_std + self.z_mean  # noqa: E731
+                    plan_free = self.v3_runner.step_latent(
+                        z_free_now, cmd_froude, frame=frame, decode_phys_fn=decode_fn
+                    )
+                    if self.v3_runner.zero_perp and self._proj_phys is not None:
+                        plan_free = plan_free @ self._proj_phys.T
+                    plan_phys_hat = decode_fn(plan_free)
+                    path = (
+                        self.v3_runner.last_path
+                        if self.v3_runner.last_path is not None
+                        else self._path_from_phys(plan_phys_hat, dt_star)
+                    )
+                    upcoming = plan_phys_hat
+                    extra["plan_free"] = plan_free
+                elif self.v3_runner.mode == "phys27":
+                    upcoming = self.v3_runner.step_phys(estimate, cmd_froude, frame=frame)
+                    path = (
+                        self.v3_runner.last_path
+                        if self.v3_runner.last_path is not None
+                        else self._path_from_phys(upcoming, dt_star)
+                    )
+                else:
+                    z_free_now = self.model.encode_z_free(
+                        self.table.take(torch.zeros(n, dtype=torch.long, device=self.device)),
+                        self.joint_history,
+                        self.imu_history,
+                        (anchor - self.a_mean) / self.a_std,
+                        emb_cached=extra.get("emb_cached"),
+                    )
+                    upcoming, plan_free = self.v3_runner.step(
+                        estimate, z_free_now, cmd_froude, frame=frame
+                    )
+                    path = (
+                        self.v3_runner.last_path
+                        if self.v3_runner.last_path is not None
+                        else self._path_from_phys(upcoming, dt_star)
+                    )
+                    extra["plan_free"] = plan_free
             if self.impedance_anchor:
                 phys = self.drive.operational_anchor_from_ratio(q, gravity, commanded)
                 phys["alpha_dt"] = q.new_full((n,), self.alpha_dt)
@@ -215,7 +325,12 @@ class PactDriver:
                 mask,
                 **extra,
             )
-            if self.impedance_anchor and self.decoupled_anchor != "radian":
+            if self.impedance_anchor and self.decoupled_anchor == "effort":
+                d_gain, d_offset = self.drive.drive_gain_offset(q, qd, default_pos=self.q0)
+                active = d_gain > 0
+                u_cmd = out.clamp(-30.0, 30.0)
+                out = torch.where(active, (u_cmd - d_offset) / d_gain.clamp_min(1e-6), torch.zeros_like(u_cmd))
+            elif self.impedance_anchor and self.decoupled_anchor != "radian":
                 out = self.drive.targets_from_torque(q, qd, out, default_pos=self.q0)
             return out[:, self.action_joints] / self.action_scale
 
@@ -243,6 +358,73 @@ class PactDriver:
                 self._emb_one[0].expand(n2, -1, -1),
                 self._emb_one[1].expand(n2, -1, -1),
             )
+        if self.v3_runner is not None:
+            dt_star = self.control_dt / self.time_unit
+            if self.v3_runner.mode == "pure_latent":
+                z_free_now = self.model.encode_z_free(
+                    self.table.take(torch.zeros(n, dtype=torch.long, device=self.device)),
+                    self.joint_history,
+                    self.imu_history,
+                    (anchor - self.a_mean) / self.a_std,
+                    emb_cached=(
+                        self._emb_one[0].expand(n, -1, -1),
+                        self._emb_one[1].expand(n, -1, -1),
+                    )
+                    if self._emb_one is not None
+                    else None,
+                )
+                decode_fn = lambda zf: self.model.decode_phys(zf) * self.z_std + self.z_mean  # noqa: E731
+                pf_orig = self.v3_runner.step_latent(
+                    z_free_now, cmd_froude, frame=frame, decode_phys_fn=decode_fn
+                )
+                if self.v3_runner.zero_perp and self._proj_phys is not None:
+                    pf_orig = pf_orig @ self._proj_phys.T
+                upcoming = decode_fn(pf_orig)
+                path = (
+                    self.v3_runner.last_path
+                    if self.v3_runner.last_path is not None
+                    else self._path_from_phys(upcoming, dt_star)
+                )
+                up_m = upcoming @ self._m_z.T
+                pf_m = pf_orig * self._m_free
+                path_m = path @ self._m_path.T
+                extra["plan_free"] = torch.cat([pf_orig, pf_m], dim=0)
+            elif self.v3_runner.mode == "phys27":
+                upcoming = self.v3_runner.step_phys(estimate, cmd_froude, frame=frame)
+                path = (
+                    self.v3_runner.last_path
+                    if self.v3_runner.last_path is not None
+                    else self._path_from_phys(upcoming, dt_star)
+                )
+                up_m = upcoming @ self._m_z.T
+                path_m = path @ self._m_path.T
+            else:
+                # Sample ONE coherent 43D plan and mirror it deterministically via (M_z, M_free),
+                # matching the exact Z_2 sagittal equivariance trained on z_free (no dual-sampler conflict).
+                z_free_now = self.model.encode_z_free(
+                    self.table.take(torch.zeros(n, dtype=torch.long, device=self.device)),
+                    self.joint_history,
+                    self.imu_history,
+                    (anchor - self.a_mean) / self.a_std,
+                    emb_cached=(
+                        self._emb_one[0].expand(n, -1, -1),
+                        self._emb_one[1].expand(n, -1, -1),
+                    )
+                    if self._emb_one is not None
+                    else None,
+                )
+                upcoming, pf_orig = self.v3_runner.step(
+                    estimate, z_free_now, cmd_froude, frame=frame
+                )
+                path = (
+                    self.v3_runner.last_path
+                    if self.v3_runner.last_path is not None
+                    else self._path_from_phys(upcoming, dt_star)
+                )
+                up_m = upcoming @ self._m_z.T
+                pf_m = pf_orig * self._m_free
+                path_m = path @ self._m_path.T
+                extra["plan_free"] = torch.cat([pf_orig, pf_m], dim=0)
         if self.impedance_anchor:
             phys = self.drive.operational_anchor_from_ratio(q, gravity, commanded)
             phys_2 = {
@@ -286,7 +468,13 @@ class PactDriver:
             mask,
             **extra,
         )
-        if self.impedance_anchor and self.decoupled_anchor != "radian":
+        if self.impedance_anchor and self.decoupled_anchor == "effort":
+            u_sym = 0.5 * (out_2[:n] + out_2[n:] @ self._m_drives.T)
+            d_gain, d_offset = self.drive.drive_gain_offset(q, qd, default_pos=self.q0)
+            active = d_gain > 0
+            u_cmd = u_sym.clamp(-30.0, 30.0)
+            out = torch.where(active, (u_cmd - d_offset) / d_gain.clamp_min(1e-6), torch.zeros_like(u_cmd))
+        elif self.impedance_anchor and self.decoupled_anchor != "radian":
             tau_sym = 0.5 * (out_2[:n] + out_2[n:] @ self._m_drives.T)
             out = self.drive.targets_from_torque(q, qd, tau_sym, default_pos=self.q0)
         else:

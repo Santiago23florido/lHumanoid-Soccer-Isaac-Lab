@@ -72,11 +72,13 @@ def read(
         "gate": "G-D1", "tag": tag, "bootstrap": draws, "min_duty": min_duty,
         "teachers": teachers, "bodies": {},
     }  # fmt: skip
+    res_base = Path(results)
+    res_dir = res_base if res_base.is_absolute() else (REPO / res_base)
     for body in BODIES:
         variant = registry(TEACHERS)[body]["variant"]
         teacher_path = REPO / teachers.format(body=body, variant=variant)
         rounds = sorted(
-            REPO.glob(f"{results}/icml_gate_d1_{tag}_r*_{body}.json"),
+            res_dir.glob(f"icml_gate_d1_{tag}_r*_{body}.json"),
             key=lambda p: int(p.stem.split("_r")[-1].split("_")[0]),
         )
         if not teacher_path.exists() or not rounds:
@@ -87,7 +89,8 @@ def read(
             k = int(path.stem.split("_r")[-1].split("_")[0])
             student = probe_table(path, min_duty)
             names = sorted(set(student) & set(teacher))
-            row: dict = {"capture_score": str(path.relative_to(REPO))}
+            cap_rel = str(path.relative_to(REPO)) if path.is_relative_to(REPO) else str(path)
+            row: dict = {"capture_score": cap_rel}
             for group in (*GROUPS, "all"):
                 chosen = [n for n in names if group == "all" or student[n]["group"] == group]
                 s, t, d, se = paired(student, teacher, chosen, lambda p: p["passes"], draws, seed)

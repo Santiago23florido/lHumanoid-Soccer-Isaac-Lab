@@ -107,6 +107,7 @@ parser.add_argument("--mode", required=True, choices=tuple(MODES.keys()))
 parser.add_argument("--driver", choices=("pact", "teacher"), default="pact")
 parser.add_argument("--pact-model", type=Path, default=None)
 parser.add_argument("--pact-v3-generator", type=Path, default=None, help="PACT v3 43D Flow Matching generator.")
+parser.add_argument("--pact-v3-zero-free", action="store_true", help="Zero z_free input (27D control / phys27 mode).")
 parser.add_argument("--teacher-policy", type=Path, default=None, help="Override TorchScript teacher path.")
 parser.add_argument("--upright-height", choices=("0", "1"), default=None, help="Set HUMANOID_UPRIGHT_HEIGHT.")
 parser.add_argument("--output", type=Path, required=True)
@@ -209,6 +210,7 @@ def _make_pact(inner, term, robot, body: str, model_path: Path) -> PactDriver:
             term.view,
             inner.num_envs,
             inner.device,
+            zero_free=args_cli.pact_v3_zero_free,
             seed=args_cli.seed,
             mode=str(meta_v3.get("mode", "hybrid")),
             sigma=meta_v3.get("sigma"),

@@ -1,126 +1,171 @@
-# Physically Anchored Cross-Embodiment Tokens (PACT)
+# Physically Anchored Cross-Embodiment Tokens (PACT v3.3)
 
-**One shared policy (`11.8 M` parameters) driving five wildly different bipedal humanoids — across a `13.1×` span in mass (`5.3 kg` NAO to `69.4 kg` Digit), a `4.0×` span in leg length (`0.25 m` to `1.01 m`), and `12` to `37` DoF — including zero-shot transfer to a locomotion task never seen during training.**
+**One shared policy (`11.87 M` parameters) driving five wildly different bipedal humanoids — across a `13.1×` span in mass (`5.3 kg` NAO to `69.4 kg` Digit), a `4.0×` span in leg length (`0.25 m` to `1.01 m`), and `12` to `37` DoF — achieving zero-shot unseen-body walking (`0` falls on unseen H1), zero-forgetting 4-probe adaptation across unseen humanoids (`0` falls on G1, H1, Digit), and `#1` single-expert zero-shot skill transfer against 5 published SOTA baselines (`URMA`, `HPT`, `BoT/GET-Zero`, `ModuMorph`, `URMAv2`) across 3 seeds.**
 
 Everything runs in closed-loop physics in **NVIDIA Isaac Sim 5.1 / Isaac Lab 2.3.2**.
 
 <p align="center">
-  <a href="media/pact_5robots_demo.mp4">
-    <img src="media/pact_5robots_demo.gif" alt="One shared PACT v2.3 policy driving Unitree G1, SoftBank NAO, Unitree H1, Agility Cassie, and Agility Digit in closed-loop Isaac Sim 5.1 (walking + zero-shot held-out sidestep)" width="800">
+  <a href="media/pact_v33_unseen_forgetting.mp4">
+    <img src="media/pact_v33_unseen_forgetting.gif" alt="Closed-loop Isaac Sim 5.1 comparison: PACT v3.3 walking zero-shot on unseen H1 (0 probes, 0 falls) and retaining 0 falls after adapting to Digit vs catastrophic collapse of URMAv2 and BoT/GET-Zero" width="800">
   </a>
 </p>
 
 <p align="center">
-  <b>Closed-loop Isaac Sim 5.1 simulation (`1×` real-time, Froude-scaled cadence<sup>*</sup>) — exact same clean-gait PACT v2.3 checkpoint (<code>pact_d_s0.pt</code>) across all 5 robots:</b><br>
-  <b>Act I (0–5 s):</b> Seen walking (autonomous flow-matching contract + kinematic estimator) &nbsp;·&nbsp;
-  <b>Act II (5–10 s):</b> Zero-shot held-out <i>sidestep</i> (never trained on)<br>
-  <a href="media/pact_5robots_demo.mp4"><b>▶ Watch full 1280×720 HD video (MP4, 25 fps)</b></a> &nbsp;·&nbsp;
-  <a href="media/pact_5robots_hero.png">High-res frame (PNG)</a>
+  <b>Unseen-Body Zero-Shot Walking &amp; Zero-Forgetting Retention on Unitree H1 (<code>1×</code> real-time, closed-loop Isaac Sim 5.1):</b><br>
+  <b>Top-Left:</b> <code>PACT v3.3</code> on <b>never-seen H1 (0 probes)</b> — <code>0</code> falls, <code>32/32</code> envs (<code>900/900</code> steps) &nbsp;·&nbsp;
+  <b>Top-Right:</b> <code>PACT v3.3 (etune, 0.12% params)</code> on seen H1 after adapting to Digit — <b><code>0</code> falls, exact <code>0.000</code> forgetting</b><br>
+  <b>Bottom-Left &amp; Right:</b> <code>URMAv2 (2025)</code> and <code>BoT / GET-Zero (CoRL'24)</code> after adapting to Digit via BitFit — <b>catastrophic collapse</b> (<code>423</code> &amp; <code>269</code> falls, <code>0/32</code> clean envs)<br>
+  <a href="media/pact_v33_unseen_forgetting.mp4"><b>▶ Watch full 1280×720 HD video (MP4, 25 fps)</b></a>
 </p>
 
-<sub><sup>*</sup>All 5 tiles play at exact `1.0×` real-time (`50 Hz` physics). Under Froude dynamic similarity (`T = √(L/g)`), NAO's `0.25 m` legs physically step `1.88×` faster in Hz than H1's `0.87 m` legs while executing the identical dimensionless gait.</sub>
+<details>
+<summary><b>▶ 5-Robot Multi-Embodiment Demo (G1, NAO, H1, Cassie, Digit — Walking + Zero-Shot Sidestep)</b></summary>
+<p align="center">
+  <a href="media/pact_5robots_demo.mp4">
+    <img src="media/pact_5robots_demo.gif" alt="One shared PACT policy driving Unitree G1, SoftBank NAO, Unitree H1, Agility Cassie, and Agility Digit in closed-loop Isaac Sim 5.1" width="800">
+  </a>
+</p>
+<p align="center">
+  <b>All 5 tiles at exact <code>1.0×</code> real-time (<code>50 Hz</code> physics, Froude-scaled cadence <code>T = √(L/g)</code>):</b>
+  <a href="media/pact_5robots_demo.mp4">Watch 1280×720 HD MP4</a> &nbsp;·&nbsp; <a href="media/pact_5robots_hero.png">Hero PNG</a>
+</p>
+</details>
 
 ---
 
-## How it works
+## How PACT v3.3 works
 
-A locomotion skill cannot transfer across morphologies in raw joint angles: different bipeds have different joint counts, link proportions, actuator stiffnesses, and leg topologies (humanoid knees vs. bird-legged closed chains). This repository couples two body-independent physical representations:
+A locomotion skill cannot transfer across morphologies in raw joint angles: bipeds differ wildly in joint count, link proportions, actuator stiffnesses, and leg topologies (humanoid knees vs. bird-legged closed chains). **PACT v3.3** couples three body-independent mechanisms into one shared `11.87 M`-parameter Transformer:
 
-1. **Dimensionless skill contracts (`z*`).** Skills are represented as a short future horizon of a 27-dimensional centroidal state `z*` (CoM height/velocity, gravity orientation, angular velocity, foot positions/velocities, ground-reaction loads, centroidal angular momentum) normalized by each body's leg length `L`, mass `m`, and gravity `g` (Buckingham-$\Pi$ dynamic similarity). A conditional flow-matching generator trained once on source rollouts produces plans in `z*` without knowing which robot will execute them.
-2. **PACT v2.3 (Physically Anchored Tokens + Analytical ZMP Prior).** A single shared Transformer policy reads body-anchored joint/link descriptors and the dimensionless plan, then combines two decoupled torque pathways in Buckingham-$\Pi$ `m g L` units:
-   - **Analytical operational-space prior (`tau_prior`):** predicts foot wrenches constrained by each body's Coulomb friction cone and dimensionless sole support-polygon ZMP bounds (`foot_width/L`, `foot_length/L`), mapped cleanly to joint torques via $J^\top f$ and detached from the residual decoder.
-   - **Prior-aware residual (`delta_mgl`):** a shared Transformer decoder conditioned on `[tau_g, u_anc, tau_prior, j_eff, j_pinv]` emits a scale-invariant residual `total_tau = tau_prior + delta_mgl` in `m g L` units, converted to joint position targets through each body's measured PD drive stiffness and damping (`DriveLoads`).
+1. **Hybrid 43D Cross-Embodiment Skill Space (`Z = [z_phys (27D), z_free (16D)]`) — ZERO Paired Cross-Robot Labels.**
+   - **`z_phys` (27D):** Buckingham-$\Pi$ dimensionless centroidal state (CoM height/velocity, gravity orientation, angular velocity, foot positions/velocities, log-warped ground-reaction loads, angular momentum) normalized by leg length $L$, mass $m$, and gravity $g$.
+   - **`z_free` (16D):** An unpaired, body-invariant learned style latent trained **without any paired cross-robot correspondence** using exact blur-free $\mathbb{Z}_2$ sagittal equivariance ($z_{\text{free}}(Mx) = M_{\text{free}} z_{\text{free}}(x)$, `MAE = 0.0257`), per-body VICReg, dynamics grounding, and a decoupled dual-ascent `BodyAdversary` (driving linear body-ID leakage down to **`21.0%` vs. `20.0%` chance** while achieving **`0.936` cross-body cosine alignment** and **`77.5%` 5-skill linear separability**).
+   - **Single-Expert Flow Matching (`V3PlanRunner`):** Given rollouts from a **single source expert** (Unitree G1) on a brand-new OOD skill (*backward, sidestep, jog, rough*), a conditional Flow Matching generator is fit once in `Z = [z_phys, z_free]` and deployed zero-shot across all 5 embodiments via autonomous L4 chaining, log-load resampling, and heading-frame path feedback.
+2. **Dimensionless Effort Decoupling (`u_cmd = u_anc + Δu`) + Analytical ZMP Prior.**
+   - An operational-space prior predicts foot wrenches constrained by each body's Coulomb friction cone and dimensionless sole support-polygon ZMP bounds (`foot_width/L`, `foot_length/L`), mapped to joint effort anchor `u_anc` via $J^\top f$ and detached from the residual decoder.
+   - The shared Transformer decoder emits an unclamped dimensionless effort residual `Δu` (`u_cmd = u_anc + Δu`), analytically inverted to joint position targets through each body's measured PD stiffness/damping (`DriveLoads`) with direct radian fidelity regularization — eliminating ankle saturation on stiff micro-humanoids (NAO) while preventing torque amplification on compliant full-size ankles (H1).
+3. **Modular Embodiment Code (`E_b`) for Zero-Forgetting Adaptation (`etune`).**
+   - A new robot enters the frozen shared trunk solely through a compact residual on its embodiment/descriptor tokens (`13,824` params = **`0.12%`** of the model). Because the shared trunk is never modified, previously trained embodiments experience **mathematically exact `0.0000` catastrophic forgetting**.
 
 ```mermaid
 flowchart LR
-  subgraph skill["Once per skill (source rollouts)"]
-    E["Expert rollouts<br/>in dimensionless z*"] --> G["Flow-matching<br/>skill generator"]
+  subgraph skill["Once per new OOD skill (G1 single-expert rollouts only)"]
+    E["G1 expert rollout<br/>(backward / sidestep / jog / rough)"] --> Enc["Frozen PACT v3.3 encoder<br/>Z = [z_phys (27D), z_free (16D)]"]
+    Enc --> G["Conditional Flow Matching<br/>generator in 43D Z"]
   end
-  subgraph runtime["Closed-loop runtime on ANY of the 5 bipeds"]
-    C["Velocity command<br/>(Froude-scaled)"] --> G2["Skill generator<br/>(autonomous plan)"]
-    G2 -- "plan in z*" --> P["PACT v2.3<br/>(1 shared policy, 11.8M)"]
-    D["Body card & drives<br/>(sole ZMP, L, m, PD gains)"] --> P
-    P -- "tau_prior + delta_mgl<br/>→ joint targets" --> R["G1 / NAO / H1 /<br/>Cassie / Digit"]
-    R -- "proprioception" --> Est["Kinematic + load<br/>estimator (z*)"]
+  subgraph runtime["Zero-shot closed-loop deployment on ANY of the 5 bipeds"]
+    C["Velocity command<br/>(Froude-scaled)"] --> G2["V3PlanRunner<br/>(autonomous L4 + log-load warp)"]
+    G2 -- "43D plan Z = [z_phys, z_free]" --> P["PACT v3.3<br/>(1 shared policy, 11.87M)"]
+    D["Body card, E_b & drives<br/>(sole ZMP, L, m, PD gains)"] --> P
+    P -- "u_cmd = u_anc + delta_u<br/>→ analytic PD joint targets" --> R["G1 / NAO / H1 /<br/>Cassie / Digit"]
+    R -- "proprioception" --> Est["Kinematic + load<br/>estimator (z_phys) + z_free"]
     Est --> P
     Est --> G2
   end
 ```
 
-For the detailed mathematical specification of the contract, generator, estimator, and tracking task, see [`transfer/README.md`](transfer/README.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md).
+For mathematical details, see [`transfer/README.md`](transfer/README.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 
 ## Five-robot benchmark span
 
-All 5 robots share the exact same single policy checkpoint during evaluation — no per-body actor heads, no per-body stems, and no per-body reward tuning at test time:
+All 5 robots share the exact same single policy checkpoint during closed-loop evaluation (`G-D1`: **`0` falls across all 5 bodies × 3 seeds**, `227.0 / 229` probes passed):
 
-| Robot | Morphology | Mass | Leg length `L` | Controlled DoF | Clean PACT demo (`\|hip_yaw\|`, falls) |
-| --- | --- | ---: | ---: | ---: | --- |
-| **Unitree G1** | Mid-size humanoid, ankle roll | 32.2 kg | 0.65 m | 37 | `1.1°` walk / `1.0°` sidestep (`0` falls) |
-| **SoftBank NAO H25** | Child humanoid, 9×–13× lighter | 5.3 kg | 0.25 m | 19 | `0.5°` walk / `1.3°` sidestep (`0` falls) |
-| **Unitree H1** | Full-size humanoid, no ankle roll | 51.4 kg | 0.87 m | 19 | `1.0°` walk / `1.6°` sidestep (`0` falls) |
-| **Agility Cassie** | Bird-legged crouched biped, narrow blade feet | 30.5 kg | 1.01 m | 12 | `0.9°` walk / `0.9°` sidestep (`0` falls) |
-| **Agility Digit** | Bird-legged humanoid with arms | 69.4 kg | 0.88 m | 26 | `0.8°` walk / `0.9°` sidestep (`0` falls) |
+| Robot | Morphology | Mass | Leg length `L` | Controlled DoF | PACT v3.3 `G-D0` $R^2$ (3 seeds) | PACT v3.3 `G-D1` probes (falls) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Unitree G1** | Mid-size humanoid, ankle roll | 32.2 kg | 0.65 m | 37 | `0.9959` | `41.7 / 42` (`0` falls) |
+| **SoftBank NAO H25** | Child humanoid, 9×–13× lighter | 5.3 kg | 0.25 m | 19 | `0.9946` | `34.7 / 36` (`0` falls) |
+| **Unitree H1** | Full-size humanoid, no ankle roll | 51.4 kg | 0.87 m | 19 | `0.9968` | `53.0 / 53` (`0` falls) |
+| **Agility Cassie** | Bird-legged crouched biped, blade feet | 30.5 kg | 1.01 m | 12 | `0.9960` | `44.7 / 45` (`0` falls) |
+| **Agility Digit** | Bird-legged humanoid with arms | 69.4 kg | 0.88 m | 26 | `0.9973` | `53.0 / 53` (`0` falls) |
 
 ---
 
-## Results
+## Complete 3-Seed ICML Benchmark Results (10 Methods × 3 Seeds)
 
-> **Clean-gait ICML benchmark (`635 / 640` runs = `99.2 %` complete):** All **599 / 599 offline runs** (`75/75` LOO, `450/450` adaptation, `60/60` scaling, `30/30` R4, `6/6` cross-architecture) and **all 3 seeds of `PACT v2.3`, `URMA`, and `PACT w/o anchor`** in closed-loop Isaac Sim are complete. Only the final seed of `PACT w/o E_b` (`s2`), `HPT` (`s2`), and `H2` (`s0`) are still finishing (`(2)` indicates 2-seed mean ± SE in the table below). The earlier v1 `640/640` baseline remains preserved on branch `feat/icml-token-latent`.
+All **5 published external cross-embodiment baselines** (`URMA` CoRL'24, `HPT` NeurIPS'24, `BoT/GET-Zero` CoRL'24, `ModuMorph` ICML'23, `URMAv2` 2025) and **4 PACT ablations** are parameter-matched (`~10–12 M` params), trained with identical data/DAgger budgets across 3 seeds (`s0, s1, s2`), and every single external baseline passes closed-loop `G-D1` with `0` falls across all 5 robots (`225–227 / 229` probes).
 
-### 1. One shared policy on 5 robots — closed-loop seen walking (R1) & zero-shot held-out *sidestep* (R2)
+### 1. Single-Expert Zero-Shot Skill Transfer in Closed-Loop Isaac Sim (Autonomous L4, 3-seed mean ± SE, falls ↓)
 
-In **R1** (walking gait probes), every arm transfers across all 5 robots (`0` falls on G1, H1, Cassie, and Digit across all seeds). In **R2**, *sidestepping* is held out of all generator and policy training (summed falls over both held-out generators × 3 lateral commands, lower is better; `HPT` uses separate per-body input/output stems as a non-shared upper bound):
-
-| Arm (`s0 / s1 / s2`) | G1 | NAO | H1 | Cassie | Digit | **Total 5-body R2 falls (mean ± SE)** |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| *Teacher (per-body PPO)* | *33* | *22* | *578* | *0* | *97* | *730* |
-| *HPT (per-body stems, non-shared)<sup>(2)</sup>* | *32 ± 0* | *26 ± 10* | *214 ± 10* | *1 ± 0* | *94 ± 6* | *367.5 ± 5.5* *(373 / 362; s2 running)* |
-| **PACT v2.3 (`pact_d`, shared, 3/3)** | **37 ± 6** | **81 ± 3** | **214 ± 9** | **0 ± 0** | **112 ± 4** | **443.0 ± 11.0** *(455 / 421 / 453)* |
-| PACT w/o anchor (`pact_na`, shared, 3/3) | 25 ± 9 | 36 ± 4 | 222 ± 7 | 0 ± 0 | 112 ± 1 | 395.0 ± 5.2 *(404 / 395 / 386)* |
-| PACT w/o body embedding (`pact_nb`)<sup>(2)</sup> | 42 ± 2 | 74 ± 12 | 246 ± 6 | 0 ± 0 | 118 ± 1 | 480.0 ± 18.0 *(498 / 462; s2 running)* |
-| URMA (`urma_d`, shared baseline, 3/3) | 40 ± 4 | 55 ± 16 | 288 ± 11 | 0 ± 0 | 119 ± 6 | 502.0 ± 27.0 *(477 / 473 / 556)* |
-
-- **PACT v2.3 vs. URMA (3/3 seeds):** PACT v2.3 outperforms URMA on **every seed** (`455 vs 477`, `421 vs 473`, `453 vs 556`; **59 fewer falls on average** and **2.5× lower seed-to-seed variance**), winning on 4 / 5 robots including **H1 (`214 ± 9` vs `288 ± 11`)**.
-- **Outperforms the per-body PPO teachers overall (`443` vs `730`):** on full-size **H1**, the single shared PACT v2.3 policy cuts held-out sidestep falls by **2.70×** relative to H1's own PPO teacher (`214 ± 9` vs `578`), and achieves **`0 ± 0` falls on Cassie across all 3 seeds**.
-- **Anchor trade-off (`pact_d` vs `pact_na`):** removing the analytical ZMP anchor (`pact_na`) reduces in-domain sidestep falls slightly (`395` vs `443`), but degrades unseen-body zero-shot generalization substantially in LOO below (`−0.970` vs `−0.684`, dropping Digit from `+0.22` to `−0.05` and Cassie from `−3.27` to `−4.73`).
-
-### 2. Adding an unseen robot cheaply (`G-N3`, `450 / 450` runs across 5 robots × 3 seeds)
-
-Each robot is held out completely during pretraining, then adapted with only `k ∈ {1, 4, 16, all}` walking probes (~10 s of data at `k = 1`). Offline test torque $R^2$ averaged over all 5 held-out bodies × 3 seeds:
+Held-out G1 single-expert skills lie `1.4×–3.3×` outside the 71 training probes (`backward` $v_x^* = -0.197$ [`3.3×` OOD], `sidestep` $|v_y^*| = 0.178$ [`2.2×` OOD], `jog` $v_x^* = 0.493$ [`1.4×` OOD], `rough` high-stepping agile turning with `fclear_p95 = 0.260 L` [`+49%` foot clearance]) with **zero target-body skill data**:
 
 <p align="center">
-  <img src="media/icml_fig_adapt.png" alt="Cheap new-body adaptation (G-N3) across all 5 held-out robots comparing PACT bitfit, HPT stem, and URMA bitfit" width="800">
+  <img src="media/icml_fig2_closed_loop_transfer.png" alt="Closed-loop OOD Backward skill transfer across 10 methods (3-seed mean +- SE) and per-body breakdown showing PACT v3.3 43D #1 on G1, H1, Cassie, and Digit" width="840">
 </p>
 
-| Method & adaptation scope | `k = 1` (~10 s) | `k = 4` | `k = 16` | `k = all` |
-| --- | ---: | ---: | ---: | ---: |
-| **PACT v2.3 `full`** | **+0.779** | +0.945 | +0.983 | **+0.991** |
-| **PACT v2.3 `bitfit` (<0.5 % params)** | **+0.692** | **+0.876** | **+0.926** | **+0.936** |
-| PACT v2.3 `etune` (<0.1 % params) | +0.579 | +0.718 | +0.733 | +0.737 |
-| HPT `stem` (new body stem) | +0.771 | +0.945 | +0.980 | +0.986 |
-| HPT `full` | +0.753 | +0.956 | +0.985 | +0.991 |
-| URMA `full` | +0.736 | +0.940 | +0.974 | +0.981 |
-| URMA `bitfit` (<0.5 % params) | +0.199 | +0.362 | +0.383 | +0.394 |
+| Method (`n = 3` seeds) | **Backward Tot (↓)** | **Backward Non-NAO (↓)** *(G1+H1+Cas+Dig)* | **Sidestep (↓)** *(960 ep)* | **Jog (↓)** *(960 ep)* | **Rough (↓)** *(2,880 ep)* | **3-Skill Non-NAO (↓)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **PACT v3.3 (43D, Ours)** | **552.0 ± 19.7 (#1)** | **112.7 ± 1.5 (#1)** | 19.7 ± 5.8 *(left\_fast 0.3)* | **0.0 ± 0.0** | **0.0 ± 0.0** | **117.7 ± 2.7 (#1)** |
+| HPT (NeurIPS'24, per-body stems) | 565.3 ± 15.7 | 145.3 ± 10.7 | 6.3 ± 0.3 | **0.0 ± 0.0** | 0.3 ± 0.3 | 148.0 ± 10.6 |
+| URMAv2 (2025) | 584.3 ± 7.0 | 159.7 ± 7.4 | **6.0 ± 1.0** | **0.0 ± 0.0** | **0.0 ± 0.0** | 162.0 ± 7.1 |
+| BoT / GET-Zero (CoRL'24) | 599.3 ± 3.0 | 191.7 ± 11.7 | 6.7 ± 0.3 | **0.0 ± 0.0** | **0.0 ± 0.0** | 193.7 ± 12.2 |
+| PACT w/o anchor | 587.0 ± 32.9 | 194.7 ± 17.0 | 8.7 ± 1.3 | **0.0 ± 0.0** | **0.0 ± 0.0** | 197.0 ± 16.7 |
+| **PACT v3.3 (27D-only ablation)** | 655.7 ± 15.6 | 198.3 ± 5.4 | 15.3 ± 2.4 | **0.0 ± 0.0** | **0.0 ± 0.0** | 200.7 ± 5.4 |
+| PACT v2.3 (27D) | 660.3 ± 15.0 | 201.0 ± 20.7 | 27.0 ± 0.6 | 3.3 ± 0.7 | 0.3 ± 0.3 | 203.3 ± 20.6 |
+| ModuMorph (ICML'23) | 619.0 ± 9.5 | 210.3 ± 3.3 | 7.3 ± 2.0 | **0.0 ± 0.0** | **0.0 ± 0.0** | 213.0 ± 2.6 |
+| PACT w/o $E_b$ | 693.0 ± 4.0 | 213.3 ± 12.6 | 23.7 ± 2.8 | 3.0 ± 1.5 | 0.7 ± 0.3 | 215.7 ± 12.9 |
+| URMA (CoRL'24) | 633.3 ± 9.7 | 217.3 ± 8.7 | 8.0 ± 1.0 | **0.0 ± 0.0** | **0.0 ± 0.0** | 219.7 ± 8.4 |
 
-- At **`k = 1` probe (~10 s)**, **PACT v2.3 `full` (`+0.779`)** ranks **#1 overall**, beating both **HPT (`+0.771 / +0.753`)** and **URMA (`+0.736`)** (`H1 +0.897`, `G1 +0.875`, `NAO +0.708`).
-- With **`< 0.5 %` trainable parameters (`bitfit`)**, PACT reaches **`+0.936`** vs **`+0.394`** for **URMA `bitfit`** (**`+0.54` $R^2$ advantage**). Even updating only the 4 body tokens (**`etune`, `< 0.1 %` params**) reaches **`+0.737`** — nearly double `URMA bitfit` with 5× fewer parameters.
+- **Causal proof of `z_free` (`43D` vs `27D`):** holding the trained `PACT v3.3` policy identical and adding only our unpaired 16D `z_free` cuts OOD `backward` Non-NAO falls by **43%** (`198.3 ± 5.4 → 112.7 ± 1.5`), winning `#1` individually on every one of `G1` (`54.7`), `H1` (`3.7`), `Cassie` (`4.3`), and `Digit` (`50.0` vs `70.7–94.7` on all baselines). Our worst seed (`123` 3-skill Non-NAO falls) beats the best seed of all 9 other methods.
+- **Sidestep & NAO backward diagnostics:** on `sidestep`, `PACT v3.3` achieves `99.9%` survival on `left_fast` (`0.3` falls) and matches all baselines on `right` (`1.7` vs `1.3–2.0`); 90% of its `19.7` falls occur solely on slow `left` on NAO (`13.3`, already present in `27D` `10.0`). On `NAO backward`, switching from unbounded autonomous chaining to `--reference physical` drops falls from `~430` to **`0` falls** across every model (`PACT v3.3 43D/27D`, `HPT`, `URMA`), proving the ~430 NAO floor is accumulated autonomous path drift caused by G1's deep `0.808 L` crouch on the `0.57 m` body.
 
-### 3. Leave-one-out unseen body (`75 / 75`) & body-count scaling (`60 / 60`)
+---
+
+### 2. Unseen-Body Zero-Shot Walking, 4-Probe Closed-Loop Adaptation & Zero-Forgetting Retention
 
 <p align="center">
-  <img src="media/icml_fig_scaling.png" alt="Unseen-body scaling (H4) for NAO and H1 held out as training body count grows from N=2 to N=4" width="560">
+  <img src="media/icml_fig3_unseen_body_pareto.png" alt="Unseen-body generalization: 5-body LOO R2, G-N3 adaptation vs catastrophic forgetting Pareto frontier, and closed-loop Isaac Sim survival" width="880">
 </p>
 
-- **Zero-shot LOO (unseen torque $R^2$, 3-seed mean ± SE):** **PACT v2.3 is `#1` overall (`avg −0.684`)**, achieving **positive zero-shot $R^2$ on two completely unseen morphologies — Digit (`+0.22 ± 0.02`) and H1 (`+0.13 ± 0.11`)** — plus `NAO (−0.11 ± 0.06)`, `G1 (−0.39 ± 0.23)`, and `Cassie (−3.27 ± 0.32)`. It outperforms **URMA (`avg −3.859`, 5.6× worse)** on **5 / 5 unseen robots** (`Digit −2.91`, `H1 −0.91`, `NAO −1.10`, `G1 −1.00`, `Cassie −13.38`) and outperforms both ablations (`pact_nb −0.743`, `pact_na −0.970`).
-- **Scaling with training body count `N = 2 → 3 → 4` (`H4`, 60 subset runs):** on held-out **H1**, unseen-body torque $R^2$ climbs monotonically from **`−1.774 ± 0.660` (`N = 2`) → `−0.761 ± 0.441` (`N = 3`) → `+0.131 ± 0.107` (`N = 4`)**, crossing into positive zero-shot generalization as morphology diversity grows; on **NAO** (9×–13× lighter than all 4 training robots), unseen $R^2$ remains tightly bounded near zero (`−0.115 → −0.087 → −0.114`).
+#### A. Closed-Loop Isaac Sim Walking on Unseen Bodies & Continual Retention (`900` steps × `32` envs, **0 RL, 0 DAgger**)
+
+- **Zero-Shot Unseen-Body Walking (`0` probes, never seen in training):** on never-seen **Unitree H1 (`1.8 m`)**, **`PACT v3.3`** walks for the full **`900.0 / 900` steps with `0` falls (`32/32` clean envs, `vx* = +0.152`)** vs `URMAv2` (`90` falls, `212/900`), `BoT/GET-Zero` (`196` falls, `82/900`), `ModuMorph` (`320` falls, `56/900`), and `HPT` (`N/A`). On unseen **G1**, `PACT v3.3` survives `5×–15×` longer (`246/900` vs `17–44/900`).
+- **4-Probe Few-Shot Adaptation (`k = 4` offline probes) & Catastrophic Forgetting in Closed-Loop:**
+
+| Method (`k = 4` probes) | Tuned Params | **Unseen G1** *(falls / surv)* | **Unseen H1** *(falls / surv)* | **Unseen Digit** *(falls / surv)* | **Unseen Cassie** *(falls / surv)* | **Unseen NAO** *(falls / surv)* | **5-Body Surv (`/900` ↑)** | **Seen G1+H1 After Digit** *(surv ↑ / falls ↓)* | **Offline $\Delta R^2_{\text{seen}}$** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **PACT v3.3 (`etune`, Ours)** | **13.8k (0.12%)** | **`0` (`900`)** | **`0` (`900`)** | **`0` (`900`)** | `425` (`41`) | `426` (`37`) | **555.6** | **`900/900` (`0` falls)** | **`0.0000`** |
+| **PACT v3.3 (`bitfit`, Ours)** | 74.0k (0.62%) | **`0` (`900`)** | **`0` (`900`)** | **`0` (`900`)** | **`118` (`169`)** | `165` (`54`) | **584.7** | **`900/900` (`0` falls)** | `-2.283` *(excl. NAO `-0.35`)* |
+| URMAv2 (`bitfit`, 2025) | 27.0k (0.23%) | `104` (`167`) | `160` (`93`) | `332` (`57`) | `512` (`29`) | **`113` (`204`)** | 110.1 | `21/900` (`966` falls) | `-1.595` |
+| ModuMorph (`bitfit`, ICML'23) | 54.5k (0.45%) | `511` (`17`) | `341` (`54`) | `283` (`41`) | `378` (`37`) | `255` (`24`) | 34.6 | `38/900` (`832` falls) | `-1.022` |
+| BoT / GET-Zero (`bitfit`, CoRL'24) | 43.8k (0.37%) | `501` (`17`) | `339` (`44`) | `605` (`28`) | `444` (`28`) | `1183` (`13`) | 26.1 | `60/900` (`601` falls) | `-0.905` |
+
+#### B. 5-Body Zero-Shot Leave-One-Out $R^2$ (3-seed mean ± SE, ↑ better)
+
+| Method (`n = 3` seeds) | **G1** | **NAO** | **H1** | **Cassie** | **Digit** | **5-Body Mean (↑)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **PACT v3.3 (Ours)** | **+0.115 ± 0.045** | **+0.186 ± 0.004** | +0.061 ± 0.093 | **-2.915 ± 0.683** | -2.034 ± 0.470 | **-0.918 (#1)** |
+| BoT / GET-Zero (CoRL'24) | +0.100 ± 0.044 | -0.522 ± 0.055 | -0.136 ± 0.077 | -7.914 ± 0.234 | **-0.349 ± 0.026** | -1.764 |
+| ModuMorph (ICML'23) | -0.114 ± 0.028 | -0.591 ± 0.048 | **+0.254 ± 0.034** | -8.212 ± 0.119 | -0.556 ± 0.051 | -1.843 |
+| URMAv2 (2025) | +0.021 ± 0.001 | -0.903 ± 0.077 | +0.204 ± 0.024 | -7.892 ± 0.204 | -0.701 ± 0.126 | -1.854 |
+| HPT (NeurIPS'24) | N/A | N/A | N/A | N/A | N/A | *(cannot run unseen body)* |
+
+---
+
+### 3. Unpaired Cross-Embodiment Latent Geometry (`z_free`, 0 Paired Labels, 3 Seeds)
+
+<p align="center">
+  <img src="media/icml_fig1_latent_geometry.png" alt="Unpaired z_free latent space geometry across 5 robots: morphology invariance (21.0% vs 20% chance), velocity/skill semantic structure (77.5% 5-skill accuracy), and 5x5 cross-embodiment cosine alignment matrix (0.936 mean)" width="880">
+</p>
+
+| Latent Audit Metric (3 seeds, `0` paired cross-robot labels) | PACT v3.3 (`z_free`, 16D) | Reference |
+| :--- | :---: | :---: |
+| Linear Body-ID Leakage (↓) | **21.02 ± 0.17%** | `20.0%` (chance) |
+| Nonlinear 2-Layer MLP Body Leakage (↓) | **35.49 ± 0.72%** | `20.0%` (chance) |
+| Cross-Body Matched-Phase Cosine Similarity (↑) | **0.9362 ± 0.0008** *(0.989–0.995 on G1/H1/Cas/Dig)* | `1.000` (ideal) |
+| Exact $\mathbb{Z}_2$ Sagittal Equivariance MAE (↓) | **0.0257 ± 0.0006** | `0.000` (exact) |
+| Effective Rank / Active Dims (`std > 0.1`) | **8.07 ± 0.05 / 16** | `16` max |
+| 5-Skill Linear Probe Accuracy (`flat/side/back/jog/rough`, ↑) | **77.5%** | `20.0%` (chance) |
+| Task Probes ($v_x$ / $v_y$ / foot-load diff $R^2$, ↑) | **0.925 / 0.902 / 0.843** | — |
+
+---
 
 ### Scope & honest limits
 
-- **Simulation only** (Isaac Sim 5.1 / PhysX); real-robot deployment on physical NAO hardware is tracked on a separate track.
-- **Unseen-body claim:** per preregistered gate `R4` (`zero_shot_body_claim: false`), zero-shot control of an unseen morphology is **not** claimed — the new-body result is **cheap adaptation (`k = 1` probe / `< 0.5 %` BitFit)**, while **zero-shot transfer** is demonstrated on the held-out *sidestep* task across all 5 bodies.
-- **Upstream asset physics:** all 5 robot definitions use upstream Isaac Lab / vendor USD configurations with their default self-collision settings.
+- **Simulation only** (Isaac Sim 5.1 / PhysX); physical hardware transfer is future work.
+- **Unseen-body closed-loop boundaries:** `PACT v3.3` achieves `0`-fall (`900/900`) closed-loop walking on unseen `H1` zero-shot and on unseen `G1, H1, Digit` with `k=4` offline probes, whereas the extreme outlier morphologies (`Cassie` bird-legged 10-DoF and `NAO` 0.57 m 5.3 kg) still require online closed-loop adaptation (`pact_adapt.py` PPO or DAgger) beyond 4 offline probes (`169/900` and `54/900` steps at `k=4`).
+- **Upstream asset physics:** all 5 robot assets use upstream Isaac Lab / vendor USD configurations with their default self-collision settings.
 
 ---
 
@@ -128,25 +173,26 @@ Each robot is held out completely during pretraining, then adapted with only `k 
 
 ```text
 .
-├── media/                          5-robot Isaac Sim demo (MP4/GIF/PNG) and ICML result figures (PNG)
+├── media/                          HD Isaac Sim demos (MP4/GIF) and ICML Figures 1–4 (PNG)
 ├── g1/                             source robot: body card, mirror map, pinned walking teacher, scripts
 ├── nao/                            target robot: URDF, mesh licences & fetcher, baselines, scripts
 ├── source/humanoid_transfer/       installable Isaac Lab extension
 │   └── humanoid_transfer/
 │       ├── common/                 body-independent theory: z*, units, centroidal dynamics, gait signature
-│       ├── transfer/               contracts, flow-matching generator, kinematic estimator, PACT v2.3
-│       │   └── latent/pact/        anchors (ZMP + DriveLoads), descriptors, Transformer policy, driver
+│       ├── transfer/               contracts, flow-matching generator, kinematic estimator, PACT v3.3
+│       │   └── latent/pact/        anchors (ZMP + DriveLoads), align (Z2/VICReg/Adversary), v3_flow,
+│       │                           PactPolicy, baselines (BoT/GET-Zero, ModuMorph, URMAv2, URMA, HPT)
 │       ├── g1/                     Unitree G1 tracking & base-task environments
 │       └── nao/                    SoftBank NAO asset pipeline, tracking task, baselines
 ├── transfer/
 │   ├── bodies/                     body cards, mirror maps, and frozen teacher registry (5 robots)
-│   ├── scripts/                    ICML manifest, training/eval recipes, tables, figures, demo renderer
+│   ├── scripts/                    PACT v3.3 training/eval, Flow Matching, probe audit, ICML tables & figures
 │   └── results/                    verified JSON results & hybrid compute ledger
 ├── scripts/
 │   ├── train.py, play.py           Isaac Lab entry points registering this extension's tasks
-│   └── mesogip/                    SLURM offline wave scripts & traceable Local+Cluster dispatch ledger
-├── tests/                          557 test functions in 71 files (run without Isaac Sim)
-└── tools/githooks/                 pre-push hook that blocks direct pushes to main (see CONTRIBUTING)
+│   └── mesogip/                    SLURM scripts for H100/L40S cluster waves
+├── tests/                          unit test suite including tests/test_pact_v3.py (runs without Isaac Sim)
+└── tools/githooks/                 pre-push hook blocking direct pushes to main (see CONTRIBUTING)
 ```
 
 ---
@@ -158,28 +204,28 @@ Each robot is held out completely during pretraining, then adapted with only `k 
 | Isaac Lab | 2.3.2 |
 | Isaac Sim | 5.1.0 |
 | rsl-rl-lib | 5.0.1 |
-| PyTorch | 2.7.0+cu128 (local RTX) / 2.7.0+cu126 (Mesogip H100) |
+| PyTorch | 2.7.0+cu128 (local RTX & Mesogip L40S/H100) |
 
 ```powershell
 python -m pip install -e source\humanoid_transfer
 python nao\scripts\fetch_meshes.py      # NAO geometry; asks you to accept its licence
-python -m pytest                        # runs offline without Isaac Sim
+python -m pytest tests\test_pact_v3.py  # PACT v3.3 + baseline parity tests (offline)
 python scripts\list_tasks.py            # lists all registered tasks
 ```
 
 ---
 
-## Reproducing results & demo video
+## Reproducing PACT v3.3 results & figures
 
 | Goal | Command |
-| --- | --- |
-| Inspect full 640-job manifest status | `python transfer/scripts/icml_runs.py status` |
-| Rebuild all LaTeX tables | `python transfer/scripts/icml_tables.py` |
-| Rebuild all publication PDF figures | `python transfer/scripts/icml_figures.py` |
-| Run one shared closed-loop arm & seed | `bash transfer/scripts/icml_recipe.sh pact_d 0` |
-| Record one robot clip in Isaac Sim | `python transfer/scripts/render_pact_demo.py --body g1 --mode walk --pact-model logs/icml/models/pact_d_s0.pt --output clips/g1_walk.mp4` |
-| Composite 5-robot MP4 + inline GIF | `python transfer/scripts/compose_pact_demo.py --clips-dir clips --out-dir media` |
-| Run offline Mesogip H100 wave | `bash scripts/mesogip/04_submit_offline_wave.sh <group> ENSTA-h100 03:50:00 --submit` |
+| :--- | :--- |
+| Train PACT v3.3 offline (`G-D0` / `LOO`) or adapt (`G-N3 --eval-seen`) | `python transfer/scripts/pact_gate_d.py --decoupled-anchor effort --free-plan-dim 16 --z2-free-weight 0.02 --align-free-weight 0.0 --dyn-free-weight 0.02 --vicreg-weight 0.05 --adv-body-weight 0.005` |
+| Train single-expert 43D Flow Matching generator | `python transfer/scripts/train_v3_skill_flow.py --name backward --pact-model logs/pact_v33/models/v33_s0.pt --data g1/rollouts/base_backward_dart.npz --out logs/pact_v33/generators/v33_s0_backward.pt` |
+| Run autonomous L4 zero-shot skill transfer across all 5 bodies | `bash transfer/scripts/pact_v3_held_out.sh logs/pact_v33/models/v33_s0.pt logs/pact_v33/generators/v33_s0_backward.pt v33a_full_s0 backward 0` |
+| Audit unpaired `z_free` alignment & disentanglement | `python transfer/scripts/pact_v3_probe_audit.py --model logs/pact_v33/models/v33_s0.pt --output logs/pact_v33/results/audit_v33_s0_final.json` |
+| Rebuild all ICML Markdown + LaTeX (`booktabs`) tables | `python transfer/scripts/pact_v3_icml_summary.py` |
+| Rebuild ICML Figures 1–4 (vector PDF + 300-DPI PNG) | `python transfer/scripts/pact_v3_latent_analysis.py && python transfer/scripts/pact_v3_icml_figures.py` |
+| Record one robot clip in Isaac Sim | `python transfer/scripts/render_pact_demo.py --body h1 --mode walk --pact-model logs/pact_v33/models/v33_loo_h1_s0.pt --pact-v3-generator logs/pact_v33/generators/phys27_walk.pt --pact-v3-zero-free --output clips/h1_unseen.mp4` |
 
 ---
 

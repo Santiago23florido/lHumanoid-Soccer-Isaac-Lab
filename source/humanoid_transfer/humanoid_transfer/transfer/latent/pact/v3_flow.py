@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -347,6 +348,21 @@ class V3PlanRunner:
         resample_space: str = "generator",
     ) -> None:
         self.generator = generator.to(device).eval()
+        self._blend_alpha: float = 0.0
+        self._blend_vec: torch.Tensor | None = None
+        self._free_scale: float | None = None
+        blend_spec = os.environ.get("PACT_V3_FREE_BLEND", "").strip()
+        if blend_spec and free_dim > 0:
+            a_str, v_str = blend_spec.split(":", 1)
+            if a_str == "scale":
+                self._free_scale = float(v_str)
+            else:
+                self._blend_alpha = float(a_str)
+                vec = [float(x) for x in v_str.split(",")]
+                if len(vec) == free_dim:
+                    self._blend_vec = torch.tensor(vec, dtype=torch.float32, device=device).view(
+                        1, 1, free_dim
+                    )
         self.mode = str(mode)
         self.free_dim = int(free_dim)
         self.skill = int(generator.skill)
@@ -610,6 +626,12 @@ class V3PlanRunner:
         plan_free = plan_raw[..., SKILL:].clamp(-1.0, 1.0)
         if self.zero_free:
             plan_free = torch.zeros_like(plan_free)
+        elif self._free_scale is not None:
+            plan_free = (self._free_scale * plan_free).clamp(-1.0, 1.0)
+        elif self._blend_vec is not None and self._blend_alpha > 0.0:
+            plan_free = (
+                (1.0 - self._blend_alpha) * plan_free + self._blend_alpha * self._blend_vec
+            ).clamp(-1.0, 1.0)
         return plan_phys, plan_free
 
 

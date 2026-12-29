@@ -137,6 +137,25 @@ class PactDriver:
                 shifted.delta_e.copy_(torch.as_tensor(residual["delta_e"]))
                 shifted.delta_d.copy_(torch.as_tensor(residual["delta_d"]))
             self.model.embodiment = shifted.to(device).eval()
+        desc_residual = checkpoint.get("desc_residual")
+        if desc_residual is not None:
+            from humanoid_transfer.transfer.latent.pact.baselines import (
+                BASELINE_DESC_ATTR,
+                JointDescResidual,
+            )
+
+            if kind not in BASELINE_DESC_ATTR:
+                raise ValueError(f"desc_residual does not belong to kind={kind!r}")
+            attr_name, width_field = BASELINE_DESC_ATTR[kind]
+            dd = torch.as_tensor(desc_residual["delta_d"])
+            db = torch.as_tensor(desc_residual["delta_b"])
+            wrapped = JointDescResidual(
+                getattr(self.model, attr_name), dd.shape[0], getattr(dims, width_field)
+            )
+            with torch.no_grad():
+                wrapped.delta_d.copy_(dd)
+                wrapped.delta_b.copy_(db)
+            setattr(self.model, attr_name, wrapped.to(device).eval())
         self.kind = kind
         self.impedance_anchor = bool(kind == "pact" and getattr(dims, "impedance_anchor", False))
         self.decoupled_anchor = (

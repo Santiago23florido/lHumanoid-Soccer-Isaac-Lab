@@ -115,8 +115,10 @@ from humanoid_transfer.transfer.latent.pact.descriptors import (  # noqa: E402
     describe,
 )
 from humanoid_transfer.transfer.latent.pact.baselines import (  # noqa: E402
+    BASELINE_DESC_ATTR,
     BotDims,
     BotPolicy,
+    JointDescResidual,
     ModuMorphDims,
     ModuMorphPolicy,
     UrmaV2Dims,
@@ -174,9 +176,9 @@ ADAPT_ARMS = {
     "pact": ("zero", "etune", "bitfit", "full"),
     "urma": ("zero", "bitfit", "full"),
     "hpt": ("stem", "full"),
-    "bot": ("zero", "bitfit", "full"),
-    "modumorph": ("zero", "bitfit", "full"),
-    "urmav2": ("zero", "bitfit", "full"),
+    "bot": ("zero", "etune", "bitfit", "full"),
+    "modumorph": ("zero", "etune", "bitfit", "full"),
+    "urmav2": ("zero", "etune", "bitfit", "full"),
 }
 
 
@@ -577,6 +579,13 @@ def adapt_parameters(
         residual = BodyResidual(model.embodiment, table, dims.body_tokens, dims.width)
         model.embodiment = residual.to(device)
         chosen += [model.embodiment.delta_e, model.embodiment.delta_d]
+    if kind in BASELINE_DESC_ATTR and arm == "etune":
+        device = next(model.parameters()).device
+        attr_name, width_field = BASELINE_DESC_ATTR[kind]
+        joints = int(table.mask.shape[1])
+        wrapped = JointDescResidual(getattr(model, attr_name), joints, getattr(dims, width_field))
+        setattr(model, attr_name, wrapped.to(device))
+        chosen += [wrapped.delta_d, wrapped.delta_b]
     if arm == "bitfit":
         chosen += bias_and_norm(model)
     if arm == "stem":
@@ -595,19 +604,35 @@ def driver_state(model: nn.Module, joints: int) -> tuple[dict, dict]:
     beside it on the body's own ``joints`` (G-N2's layout; its padded rows are masked)."""
     state = model.state_dict()
     residual = getattr(model, "embodiment", None)
-    if not isinstance(residual, BodyResidual):
-        return state, {}
-    state = {
-        k.replace("embodiment.inner.", "embodiment.", 1): v
-        for k, v in state.items()
-        if not k.startswith("embodiment.delta_")
-    }
-    return state, {
-        "residual": {
-            "delta_e": residual.delta_e.detach().cpu(),
-            "delta_d": residual.delta_d.detach().cpu()[:joints],
+    if isinstance(residual, BodyResidual):
+        state = {
+            k.replace("embodiment.inner.", "embodiment.", 1): v
+            for k, v in state.items()
+            if not k.startswith("embodiment.delta_")
         }
-    }
+        return state, {
+            "residual": {
+                "delta_e": residual.delta_e.detach().cpu(),
+                "delta_d": residual.delta_d.detach().cpu()[:joints],
+            }
+        }
+    for attr_name, _ in BASELINE_DESC_ATTR.values():
+        wrapped = getattr(model, attr_name, None)
+        if isinstance(wrapped, JointDescResidual):
+            prefix_in = f"{attr_name}.inner."
+            prefix_del = f"{attr_name}.delta_"
+            state = {
+                k.replace(prefix_in, f"{attr_name}.", 1): v
+                for k, v in state.items()
+                if not k.startswith(prefix_del)
+            }
+            return state, {
+                "desc_residual": {
+                    "delta_d": wrapped.delta_d.detach().cpu()[:joints],
+                    "delta_b": wrapped.delta_b.detach().cpu(),
+                }
+            }
+    return state, {}
 
 
 def main() -> int:
@@ -1617,8 +1642,12 @@ def main() -> int:
         for i, b in enumerate(bodies):
             if args.adapt and i != added and not eval_seen_bodies:
                 continue  # G-N3 reads the added body (unless --eval-seen measures retention)
-            if kind == "hpt" and i not in train_index:
+            if kind == "hpt" and not args.adapt and i not in train_index:
                 continue  # a body HPT was not trained on has an untrained stem and head
+            if kind in BASELINE_DESC_ATTR:
+                desc_mod = getattr(model, BASELINE_DESC_ATTR[kind][0], None)
+                if isinstance(desc_mod, JointDescResidual):
+                    desc_mod.active = i == added
             out = []
             with torch.no_grad():
                 use_residual = kind == "pact" and isinstance(model.embodiment, BodyResidual) and i == added
@@ -1675,6 +1704,10 @@ def main() -> int:
                         targets = pred.float()
                     out.append(targets[:, : len(b.controlled)].cpu().numpy())
             predictions[arm][i] = np.concatenate(out)
+        if kind in BASELINE_DESC_ATTR:
+            desc_mod = getattr(model, BASELINE_DESC_ATTR[kind][0], None)
+            if isinstance(desc_mod, JointDescResidual):
+                desc_mod.active = True
         prefix = PREFIX[arm]
         name = f"{prefix}_{args.hold_out or 'all'}"
         if args.adapt:

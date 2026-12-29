@@ -264,7 +264,7 @@ def main() -> int:
     linear_body_acc = float(np.mean(lin_logits.argmax(axis=1) == Y_bte))
     mlp_body_acc = mlp_body_probe(X_btr, Y_btr, X_bte, Y_bte, len(names), device, seed=args.seed)
 
-    # 2. Cross-embodiment 5x5 cosine similarity & L2 matrix on held-out (probe_id, phase_bin)
+    # 2. Cross-embodiment 5x5 cosine, mean-centered cosine, Linear CKA, & cross-body retrieval
     proto: dict[str, dict[int, np.ndarray]] = {}
     for name, b in zip(names, bodies):
         ev = b.evaluate & (b.probe_id >= 0)
@@ -277,27 +277,64 @@ def main() -> int:
             d_b[int(k)] = zf_ev[keys == k].mean(axis=0)
         proto[name] = d_b
 
+    # Global mean across all held-out test samples for mean-centered cosine similarity
+    z_global_mean = np.concatenate([z_all[n][b.evaluate] for n, b in zip(names, bodies)], axis=0).mean(
+        axis=0, keepdims=True
+    )
+
     cos_mat: dict[str, dict[str, float]] = {n: {} for n in names}
+    ccos_mat: dict[str, dict[str, float]] = {n: {} for n in names}
+    cka_mat: dict[str, dict[str, float]] = {n: {} for n in names}
     l2_mat: dict[str, dict[str, float]] = {n: {} for n in names}
-    off_cos, off_l2 = [], []
+    off_cos, off_ccos, off_cka, off_l2 = [], [], [], []
+    ret_top1, ret_top5, ret_counts = [], [], []
     for i, a in enumerate(names):
         for j, b_name in enumerate(names):
             shared = sorted(set(proto[a]).intersection(proto[b_name]))
             if not shared:
                 cos_mat[a][b_name] = float("nan")
+                ccos_mat[a][b_name] = float("nan")
+                cka_mat[a][b_name] = float("nan")
                 l2_mat[a][b_name] = float("nan")
                 continue
-            va = np.stack([proto[a][k] for k in shared], axis=0)
-            vb = np.stack([proto[b_name][k] for k in shared], axis=0)
+            va = np.stack([proto[a][k] for k in shared], axis=0).astype(np.float64)
+            vb = np.stack([proto[b_name][k] for k in shared], axis=0).astype(np.float64)
             cs = np.sum(va * vb, axis=1) / (
                 np.linalg.norm(va, axis=1) * np.linalg.norm(vb, axis=1) + 1e-8
             )
+            va_c = va - z_global_mean
+            vb_c = vb - z_global_mean
+            ccs = np.sum(va_c * vb_c, axis=1) / (
+                np.linalg.norm(va_c, axis=1) * np.linalg.norm(vb_c, axis=1) + 1e-8
+            )
+            # Linear CKA on row-centered matched prototypes
+            xa = va - va.mean(axis=0, keepdims=True)
+            xb = vb - vb.mean(axis=0, keepdims=True)
+            hsic_ab = float(np.sum((xa.T @ xb) ** 2))
+            hsic_aa = float(np.sum((xa.T @ xa) ** 2))
+            hsic_bb = float(np.sum((xb.T @ xb) ** 2))
+            cka = hsic_ab / max(math.sqrt(hsic_aa * hsic_bb), 1e-12)
+
             l2 = np.linalg.norm(va - vb, axis=1)
             cos_mat[a][b_name] = float(np.mean(cs))
+            ccos_mat[a][b_name] = float(np.mean(ccs))
+            cka_mat[a][b_name] = float(cka)
             l2_mat[a][b_name] = float(np.mean(l2))
             if i < j:
                 off_cos.append(float(np.mean(cs)))
+                off_ccos.append(float(np.mean(ccs)))
+                off_cka.append(float(cka))
                 off_l2.append(float(np.mean(l2)))
+            if i != j and len(shared) >= 5:
+                # Cross-body retrieval: query robot a's centered prototype against all of robot b's
+                na = va_c / (np.linalg.norm(va_c, axis=1, keepdims=True) + 1e-8)
+                nb = vb_c / (np.linalg.norm(vb_c, axis=1, keepdims=True) + 1e-8)
+                sim = na @ nb.T  # (M, M)
+                ranks = np.argsort(-sim, axis=1)
+                idx_true = np.arange(len(shared))[:, None]
+                ret_top1.append(float(np.mean(ranks[:, 0] == idx_true[:, 0])))
+                ret_top5.append(float(np.mean(np.any(ranks[:, :5] == idx_true, axis=1))))
+                ret_counts.append(len(shared))
 
     # 3. Task & null-space Ridge R^2 probes (train probes -> held-out test probes)
     task_targets_tr: dict[str, list[np.ndarray]] = {}
@@ -484,8 +521,17 @@ def main() -> int:
         },
         "cross_embodiment": {
             "mean_offdiag_cosine": round(float(np.mean(off_cos)), 4) if off_cos else 0.0,
+            "mean_offdiag_centered_cosine": round(float(np.mean(off_ccos)), 4) if off_ccos else 0.0,
+            "mean_offdiag_cka": round(float(np.mean(off_cka)), 4) if off_cka else 0.0,
             "mean_offdiag_l2": round(float(np.mean(off_l2)), 4) if off_l2 else 0.0,
+            "retrieval_top1": round(float(np.mean(ret_top1)), 4) if ret_top1 else 0.0,
+            "retrieval_top5": round(float(np.mean(ret_top5)), 4) if ret_top5 else 0.0,
+            "retrieval_chance": round(1.0 / float(np.mean(ret_counts)), 4) if ret_counts else 0.0,
             "cosine_matrix": {a: {b: round(v, 4) for b, v in row.items()} for a, row in cos_mat.items()},
+            "centered_cosine_matrix": {
+                a: {b: round(v, 4) for b, v in row.items()} for a, row in ccos_mat.items()
+            },
+            "cka_matrix": {a: {b: round(v, 4) for b, v in row.items()} for a, row in cka_mat.items()},
             "l2_matrix": {a: {b: round(v, 4) for b, v in row.items()} for a, row in l2_mat.items()},
         },
         "task_and_nullspace_r2": probe_r2,
@@ -510,8 +556,12 @@ def main() -> int:
         f"(chance={100.0/len(names):.1f}%)"
     )
     print(
-        f"  Cross-body    : mean off-diag cos={report['cross_embodiment']['mean_offdiag_cosine']:.3f} | "
-        f"L2={report['cross_embodiment']['mean_offdiag_l2']:.3f}"
+        f"  Cross-body    : cos={report['cross_embodiment']['mean_offdiag_cosine']:.3f} | "
+        f"centered_cos={report['cross_embodiment']['mean_offdiag_centered_cosine']:.3f} | "
+        f"CKA={report['cross_embodiment']['mean_offdiag_cka']:.3f} | "
+        f"ret@1={report['cross_embodiment']['retrieval_top1']*100:.1f}% "
+        f"ret@5={report['cross_embodiment']['retrieval_top5']*100:.1f}% "
+        f"(chance={report['cross_embodiment']['retrieval_chance']*100:.2f}%)"
     )
     print(
         f"  Geometry      : std={report['geometry']['mean_dim_std']:.3f} | "

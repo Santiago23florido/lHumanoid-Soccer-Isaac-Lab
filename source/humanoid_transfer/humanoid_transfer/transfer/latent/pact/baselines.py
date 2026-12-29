@@ -448,9 +448,46 @@ class UrmaV2Policy(nn.Module):
         return joint_obs.new_zeros(batch, LEARNED), out
 
 
+# ---------------------------------------------------------------------------
+# Frozen-trunk per-body adaptation wrapper (fair zero-forgetting etune)
+# ---------------------------------------------------------------------------
+
+BASELINE_DESC_ATTR: dict[str, tuple[str, str]] = {
+    "bot": ("joint_desc", "width"),
+    "modumorph": ("morph_enc", "width"),
+    "urmav2": ("describe", "description"),
+}
+
+
+class JointDescResidual(nn.Module):
+    """Per-body learned residual on a baseline's joint-descriptor embeddings.
+
+    Freezes the entire shared trunk (structural zero forgetting on previously-seen bodies)
+    and adapts only a compact per-body residual ``delta_d`` (per joint) + ``delta_b``
+    (body-level offset) — matching the parameter budget and continual-learning protocol of
+    PACT's :class:`~.actor.BodyResidual`.
+    """
+
+    def __init__(self, inner: nn.Module, joints: int, width: int) -> None:
+        super().__init__()
+        self.inner = inner
+        self.delta_d = nn.Parameter(torch.zeros(joints, width))
+        self.delta_b = nn.Parameter(torch.zeros(1, width))
+        self.active: bool = True
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.inner(x)
+        if not self.active:
+            return out
+        j = out.shape[1]
+        return out + self.delta_d[:j][None] + self.delta_b[None]
+
+
 __all__ = [
+    "BASELINE_DESC_ATTR",
     "BotDims",
     "BotPolicy",
+    "JointDescResidual",
     "ModuMorphDims",
     "ModuMorphPolicy",
     "UrmaV2Dims",

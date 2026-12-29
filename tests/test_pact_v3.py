@@ -681,3 +681,102 @@ def test_external_icml_baselines_param_parity_and_driver(tmp_path: Path):
         with torch.inference_mode():
             act = drv(policy_obs, q, qd, tgt, grav, omega, command=command, frame=frame)
         assert act.shape == (num_envs, j_count) and torch.isfinite(act).all()
+
+
+def test_baseline_frozen_trunk_etune_zero_forgetting():
+    """Verify frozen-trunk per-body etune for BoT, ModuMorph, and URMAv2:
+    1. Only delta_d & delta_b are trainable; 100% of shared trunk params stay frozen.
+    2. Updating delta_d & delta_b changes adapted-body outputs while seen-body outputs
+       (active=False) remain bit-for-bit identical (structural zero forgetting).
+    3. driver_state + PactDriver round-trip preserves adapted predictions exactly.
+    """
+    import sys
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "transfer" / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pact_gate_d as pgd
+    from humanoid_transfer.transfer.latent.pact.baselines import (
+        BASELINE_DESC_ATTR,
+        BotDims,
+        BotPolicy,
+        JointDescResidual,
+        ModuMorphDims,
+        ModuMorphPolicy,
+        UrmaV2Dims,
+        UrmaV2Policy,
+    )
+
+    torch.manual_seed(77)
+    card, desc, contacts, anchors, drive, q0, _ = _load_body("nao")
+    j_count = len(desc.joint_names)
+    table = stack_bodies([desc], [contacts])
+    b_batch = table.take(torch.zeros(2, dtype=torch.long))
+    view = 4
+    jo = torch.randn(2, j_count, 4, 3)
+    im = torch.randn(2, 4, 6)
+    anc = torch.randn(2, SKILL)
+    pl = torch.randn(2, view, SKILL)
+    pr = torch.randn(2, view, SKILL)
+    pt = torch.linspace(0.1, 0.4, view)[None].expand(2, -1)
+    pp = torch.randn(2, view, 3)
+    pm = torch.ones(2, view, dtype=torch.bool)
+
+    specs = [
+        ("bot", BotDims(history=4, width=64, heads=4, depth=2), BotPolicy),
+        ("modumorph", ModuMorphDims(history=4, width=64, heads=4, depth=2, hyper_hidden=64, rank=8), ModuMorphPolicy),
+        ("urmav2", UrmaV2Dims(history=4, plan_steps=9, description=64, joint=64, pool_slots=2, action_tokens=4, core=128, decoder_heads=4, decoder_layers=1), UrmaV2Policy),
+    ]
+    for kind, dims, cls in specs:
+        pol = cls(dims).eval()
+        with torch.no_grad():
+            _, out_before = pol(b_batch, jo, im, anc, pl, pr, pt, pp, pm)
+
+        tuned = pgd.adapt_parameters(pol, kind, "etune", dims, table, added=0)
+        attr_name, width_field = BASELINE_DESC_ATTR[kind]
+        wrapped = getattr(pol, attr_name)
+        assert isinstance(wrapped, JointDescResidual)
+        assert len(tuned) == 2  # delta_d, delta_b only
+        assert sum(p.numel() for p in tuned) == (j_count + 1) * getattr(dims, width_field)
+
+        # Simulate adaptation step on delta_d / delta_b
+        opt = torch.optim.Adam(tuned, lr=0.1)
+        for _ in range(3):
+            opt.zero_grad()
+            _, pred = pol(b_batch, jo, im, anc, pl, pr, pt, pp, pm)
+            pred.square().mean().backward()
+            opt.step()
+
+        pol.eval()
+        with torch.no_grad():
+            wrapped.active = True
+            _, out_adapted = pol(b_batch, jo, im, anc, pl, pr, pt, pp, pm)
+            wrapped.active = False
+            _, out_seen = pol(b_batch, jo, im, anc, pl, pr, pt, pp, pm)
+            wrapped.active = True
+
+        assert (out_adapted - out_before).abs().max().item() > 1e-3, f"{kind}: etune did not change adapted output"
+        assert (out_seen - out_before).abs().max().item() == 0.0, f"{kind}: trunk leaked into seen body!"
+
+        # Round-trip save/load via driver_state + PactDriver
+        state, extra = pgd.driver_state(pol, j_count)
+        assert "desc_residual" in extra
+        ck = {
+            "kind": kind,
+            "state": state,
+            **extra,
+            "dims": vars(dims),
+            "z_mean": np.zeros(SKILL, np.float32),
+            "z_std": np.ones(SKILL, np.float32),
+            "a_mean": np.zeros(SKILL, np.float32),
+            "a_std": np.ones(SKILL, np.float32),
+        }
+        drv = PactDriver(
+            ck, desc, contacts, anchors, drive,
+            default_joint_pos=torch.as_tensor(q0), action_joints=slice(None),
+            action_scale=float(card["control"]["action_scale"]), view=view,
+            skill_mean=torch.zeros(SKILL), skill_std=torch.ones(SKILL),
+            control_dt=0.02, num_envs=2, device="cpu",
+        )
+        with torch.no_grad():
+            _, out_loaded = drv.model(b_batch, jo, im, anc, pl, pr, pt, pp, pm)
+        assert torch.allclose(out_loaded, out_adapted, atol=1e-6), f"{kind}: driver_state roundtrip mismatch"
